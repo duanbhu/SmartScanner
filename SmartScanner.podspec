@@ -2,12 +2,12 @@ Pod::Spec.new do |s|
   s.name = 'SmartScanner'
   s.module_name = 'SmartScanner'
   s.version = '2.0.0'
-  s.summary = 'Continuous phone, privacy and extension scanning with PP-OCRv6 ONNX'
+  s.summary = 'Continuous number scanning with selectable ONNX and Google ML Kit'
   s.homepage = 'https://github.com/duanbhu/SmartScanner'
   s.license = { :type => 'MIT', :file => 'LICENSE' }
   s.author = { 'duanbhu' => '310701836@qq.com' }
   s.source = { :git => 'https://github.com/duanbhu/SmartScanner.git', :tag => s.version.to_s }
-  s.ios.deployment_target = '16.0'
+  s.ios.deployment_target = '15.1'
   s.swift_version = '5.0'
   s.static_framework = true
   s.default_subspecs = 'ONNX'
@@ -23,9 +23,15 @@ Pod::Spec.new do |s|
     core.frameworks = 'AVFoundation', 'Vision', 'CoreImage', 'CryptoKit'
     core.pod_target_xcconfig = { 'CLANG_CXX_LANGUAGE_STANDARD' => 'c++17', 'CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER' => 'NO' }
   end
-  ['ONNX', 'Apple', 'Google', 'Paddle'].each do |name|
+  ['ONNX', 'Apple', 'Paddle'].each do |name|
     s.subspec name do |alias_spec|
       alias_spec.dependency 'SmartScanner/Core'
     end
+  end
+  s.subspec 'Google' do |google|
+    google.dependency 'SmartScanner/Core'
+    google.dependency 'GoogleMLKit/BarcodeScanning', '6.0.0'
+    google.dependency 'GoogleMLKit/TextRecognition', '6.0.0'
+    google.dependency 'GoogleMLKit/TextRecognitionChinese', '6.0.0'
   end
 end

@@ -27,15 +27,15 @@ public protocol DetecteEngineProtocol {
     /// 释放引擎内部占用的模型或缓存资源；默认实现为空。
     func releaseResources()
     
-    /// 识别图片， 目前仅处理条码、二维码识别
-    func recognize(image: UIImage, completion: (DetectResult) -> ())
+    /// 识别图片，目前仅处理条码、二维码；completion 可在方法返回后异步调用。
+    func recognize(image: UIImage, completion: @escaping (DetectResult) -> ())
 }
 
 @objc(SmartScannerImageDetector)
 public class ImageDetector: NSObject {
     public typealias CompletionHandler = (DetectResult) -> Void
     var detecteOptions: DetecteOptions
-    private let engine: ONNXEngine
+    private let engine: RealtimeRecognitionEngine
     private var callback: CompletionHandler?
     private var configuration = ScanConfiguration()
     private var activeConfiguration = ScanConfiguration()
@@ -94,12 +94,13 @@ public class ImageDetector: NSObject {
 
     public init(options: DetecteOptions, engines: DetecteEngineProtocol...) {
         detecteOptions = options
-        engine = engines.compactMap { $0 as? ONNXEngine }.first ?? ONNXEngine(options: options)
+        engine = engines.first as? RealtimeRecognitionEngine ?? ONNXEngine(options: options)
         super.init()
-        if engines.contains(where: { !($0 is ONNXEngine) }) {
-            lastError = NSError(domain: "SmartScanner.UnsupportedEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: "Only built-in ONNX engines are supported"])
-            active = false
+        if engines.count > 1 || engines.contains(where: { !($0 is RealtimeRecognitionEngine) }) {
+            rejectEngineSelection()
         }
+        if lastError == nil { lastError = engine.availabilityError }
+        if lastError != nil { active = false }
         rebuild()
         cleanupTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.core?.cleanup(nowMs: ProcessInfo.processInfo.systemUptime*1000) }
         let center = NotificationCenter.default
@@ -113,14 +114,26 @@ public class ImageDetector: NSObject {
             else if !self.manualPause && !self.stopped && UIApplication.shared.applicationState == .active { self.active = true; self.status("scanning") }
         })
     }
+    public convenience init(options: DetecteOptions, engine: ScannerEngine) {
+        let backend: DetecteEngineProtocol = engine == .google ? GoogleEngine(options:options) : ONNXEngine(options:options)
+        self.init(options:options, engines:backend)
+    }
+    func rejectEngineSelection() {
+        lastError = NSError(domain:"SmartScanner.UnsupportedEngine",code:1,
+                            userInfo:[NSLocalizedDescriptionKey:"Select exactly one built-in recognition engine"])
+        active = false
+        core?.invalidate()
+    }
     deinit { cleanupTimer?.invalidate(); observers.forEach { NotificationCenter.default.removeObserver($0) } }
     private func main(_ work: @escaping () -> Void) { if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) } }
     private func rebuild() {
         guard !detecteOptions.isEmpty else { core = nil; return }
         do {
-            if lastError?.domain != "SmartScanner.UnsupportedEngine" { lastError = nil }
+            guard lastError?.domain != "SmartScanner.UnsupportedEngine" else { return }
+            if let error = engine.availabilityError { lastError = error; active = false; status("engineUnavailable"); return }
+            lastError = nil
             activeConfiguration = configuration.copy() as! ScanConfiguration
-            let settings = activeConfiguration.snapshot(detecteOptions)
+            let settings = try engine.settings(configuration:activeConfiguration, options:detecteOptions)
             if let core = core { try core.reset(settings: settings) } else { core = try ScanCore(settings: settings) }
             engine.lineBreaks = settings.lineBreaks
         } catch { lastError = error as NSError; active = false; status("invalidConfiguration") }
@@ -167,7 +180,7 @@ public class ImageDetector: NSObject {
         retryBudget.recordRegular(output.2)
         core.observeRisks(output.0,ticket:ticket,nowMs:now)
         admission.lock();let newer=latestCaptured>ticket.capturedMs && latestCaptured-lastDispatch>=interval;admission.unlock()
-        if let request=core.retryRequest(),let image=output.1?.cgImage,
+        if engine.supportsLocalRefinement,let request=core.retryRequest(),let image=output.1?.cgImage,
            let deadline=retryBudget.deadline(captured:ticket.capturedMs,now:now,maxAge:activeConfiguration.maxFrameAgeMs,
                                             thermalAllowed:ProcessInfo.processInfo.thermalState == .nominal || ProcessInfo.processInfo.thermalState == .fair,newerFrameReady:newer),
            core.reserveRetry(request) {
@@ -204,6 +217,7 @@ public class ImageDetector: NSObject {
                 guard let self = self, self.active, self.callback != nil, self.hasResultReceiver?() != false,
                       let core = self.core, core.deliver(event.id) != nil else { self?.core?.cancel(event.id); return }
                 result.eventID = event.id.uuidString; result.confidence = event.candidates.map(\.confidence).min() ?? 0
+                result.confidenceAvailable = self.engine.providesTextConfidence || event.candidates.allSatisfy { $0.kind == .barcode || $0.kind == .qrcode }
                 result.confirmationCount = event.hits; result.confirmationMethod = event.method
                 self.callback?(result)
             }

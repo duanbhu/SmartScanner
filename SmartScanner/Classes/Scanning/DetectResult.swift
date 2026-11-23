@@ -11,6 +11,8 @@ import UIKit
 @objcMembers
 public class DetectResult: NSObject {
     public var eventID: String?
+    /// Google ML Kit iOS 不提供文本置信度；为 false 时 confidence 不可当成准确率。
+    public var confidenceAvailable = true
     public var confidence: Double = 0
     public var confirmationCount: Int = 0
     public var confirmationMethod: String?

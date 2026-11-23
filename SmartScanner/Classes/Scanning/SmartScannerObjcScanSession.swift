@@ -18,17 +18,23 @@ public final class SmartScannerObjcScanSession: NSObject {
     private var detector: ImageDetector
     private var resultHandler: ((DetectResult) -> Void)?
 
-    public init?(preview: UIView, detectOptions: Int) {
+    public convenience init?(preview: UIView, detectOptions: Int) {
+        self.init(preview:preview, detectOptions:detectOptions, engine:.onnx)
+    }
+
+    public init?(preview: UIView, detectOptions: Int, engine: ScannerEngine) {
         guard let cameraCapturer = CameraCapturer(preview: preview) else {
             return nil
         }
 
         self.preview = preview
         self.cameraCapturer = cameraCapturer
-        self.detector = makeSmartScannerDefaultDetector(options: DetecteOptions(rawValue: detectOptions))
+        self.detector = ImageDetector(options:DetecteOptions(rawValue:detectOptions), engine:engine)
         super.init()
         bindRecognizer()
     }
+
+    public var lastError: NSError? { detector.lastError }
 
     public func setResultHandler(_ handler: ((DetectResult) -> Void)?) {
         resultHandler = handler

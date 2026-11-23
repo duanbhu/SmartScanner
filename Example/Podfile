@@ -1,16 +1,18 @@
 source 'https://cdn.cocoapods.org/'
-platform :ios, '16.0'
+platform :ios, '15.1'
 use_frameworks!
 target 'SmartScanner_Example' do
   pod 'SmartScanner/ONNX', :path => '../'
+  pod 'SmartScanner/Google', :path => '../' if ENV['SMARTSCANNER_GOOGLE'] == '1'
   target 'SmartScanner_Tests' do
-    inherit! :complete
+    # 宿主已静态链接 SDK，测试 target 仅继承搜索路径，避免 ML Kit 类重复加载。
+    inherit! :search_paths
   end
 end
 post_install do |installer|
   installer.pods_project.targets.each do |target|
     target.build_configurations.each do |config|
-      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '16.0'
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.1'
       config.build_settings['CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER'] = 'NO'
     end
   end

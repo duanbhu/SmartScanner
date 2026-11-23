@@ -6,7 +6,7 @@
 
 视频采集 → 扫描框坐标映射与裁图 → ONNX 文本检测及识别 → 同行聚合、相邻行接续 → 号码字段解析 → 历史字段风险校验 → 高分直出或多帧确认 → pending 校验 → 主线程结果回调 → 连续去重。
 
-两端使用同一套 PP-OCRv6 Tiny 检测和识别模型，两份 model-manifest.json 的四个 SHA-256 值一致。文字识别仅走 ONNX Runtime CPU。SDK 内仍保留隐私号、条码和二维码能力；当前两个实时 Demo 只启用手机号、虚拟转接号。
+两端使用同一套 PP-OCRv6 Tiny 检测和识别模型，两份 model-manifest.json 的四个 SHA-256 值一致。Android 文字识别走 ONNX Runtime CPU；iOS 默认相同，但调用方可额外集成 `/Google` 并选择真正的 ML Kit（见文末补充）。SDK 内仍保留隐私号、条码和二维码能力；当前两个实时 Demo 只启用手机号、虚拟转接号。
 
 SDK 换行默认关闭，两个 Demo 均显式开启。全屏是相机预览范围，文字 OCR 输入仍是扫描框 ROI，不是每帧识别整个预览。
 
@@ -118,3 +118,16 @@ rescanCurrentTarget 清确认票和返回去重，但保留字段风险。stop �
 - Android 核心：[ScanCore.kt](../android/scanner-core/src/main/kotlin/com/smartscanner/core/ScanCore.kt)、[FieldAnalysis.kt](../android/scanner-core/src/main/kotlin/com/smartscanner/core/FieldAnalysis.kt)、[NumberParser.kt](../android/scanner-core/src/main/kotlin/com/smartscanner/core/NumberParser.kt)
 - iOS 配置：[ScanConfiguration.swift](../SmartScanner/Classes/Realtime/ScanConfiguration.swift)
 - 相机：[CameraCapturer.swift](../SmartScanner/Classes/CameraCapturer.swift)、[CameraController.kt](../android/scanner-camera/src/main/java/com/smartscanner/camera/CameraController.kt)
+
+
+## iOS 调用方选择后端（2026-11-23 补充）
+
+本节取代此前 Google 只是 ONNX 别名的约定。`GoogleEngine` / `GoogleEngineUpgrade` 恢复真正的 ML Kit 文字和条码识别，`ONNXEngine` / `AppleEngine` / `PaddleEngine` 保持 ONNX。调用方通过既有 `engines:` 参数或新增 `engine: ScannerEngine` 选择一个后端，未选择时默认 ONNX；不同时运行、投票融合或失败回退。一次传入多个后端明确拒绝。
+
+`SmartScanner/Google` 和 `SmartScannerObjc/Google` 是可选依赖，固定 GoogleMLKit BarcodeScanning / TextRecognition / TextRecognitionChinese 6.0.0，沿用 MobileExt 的基线。仅 ONNX 的依赖树不包含 ML Kit。当前 Core 仍包含 ONNX，因此选 Google 不代表会移除 ONNX 包体，但 Google 扫描不加载或执行 ONNX 模型。
+
+Google 的文本行框转换为同坐标的 ScanLine，使用相同字段解析、风险恢复和 ScanCore；ML Kit iOS 没有行置信度，文本以未知分数 0 输入，后端将计票设置的最小分置 0、高分阈值置 1，强制按调用方配置的不同帧次数确认。先校验原配置再应用后端策略，错误的配置仍报错。结果 confidenceAvailable=false，confidence=0；条码独立返回时可用标记为 true。未知分数不会伪装成 ONNX 高分直出。
+
+ML Kit 工厂实例可能共享，所有扫描和释放在一个全局串行队列执行，不让多个页面并发调用 results(in:)。Google 不执行 ONNX 的局部放大重试，后续正常帧继续观察；两种后端共同使用单帧在途、热状态节流、生命周期取消和去重。Google 未集成时选择它返回 EngineUnavailable，reset/retry 不会把它改成 ONNX。
+
+`.secretSheet` 的同 ROI 号码与条码要求保留。MobileExt 连扫模式须扩大 ROI；原有分步模式的 `.barcode` / `.phoneNumber` 切换继续支持。Google 后端没有承诺恢复原来全屏条码与窄 ROI 号码的跨区域拼接。Android 本轮保持 ONNX。

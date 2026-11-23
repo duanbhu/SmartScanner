@@ -1,10 +1,10 @@
 # SmartScanner 2.0 实现与验证
 
-代码实现采用 iOS 16+ / Android API 26+、PP-OCRv6 Tiny ONNX CPU 路径。此版本未发布远程仓库，也没有经过生产准确率或长时真机验收。
+代码实现采用 iOS 15.1+ / Android API 26+、默认 PP-OCRv6 Tiny ONNX CPU 路径；iOS 另支持调用方选择可选 Google ML Kit。代码已有 Git 分支，未发布 CocoaPods / Maven，也没有经过生产准确率或长时真机验收。
 
 ## 已实现
 
-- iOS 原入口及旧引擎名称兼容，两个 podspec 的旧 subspec 全部转 ONNX；依赖树已移除 Lite 和 ML Kit 文本识别。Core 现在也包含 ONNX。
+- iOS 原入口兼容，默认及 Apple/Paddle 别名使用 ONNX；Google subspec 可选接入真正的 ML Kit。两个 podspec 均移除 Lite，默认仅 ONNX 的依赖树不含 ML Kit。Core 现在也包含 ONNX。
 - Android scanner-core、scanner-onnx、scanner-camera、scanner-ui、scanner-barcode、scanner-sdk 六个模块，Kotlin / Java 示例，AAR + POM / Gradle metadata。
 - 全屏预览、可配置 ROI、单推理在途、初始 200 ms 节流、模型复用、主线程回调、生命周期取消和热状态调频。
 - 三类号码提取、候选独立置信度、严格阈值、不同帧计票、按类型次数、自适应窗口、字段解析、分机线索、歧义阻止、连续去重和显式重扫。示例仅启用 phone / virtual，隐私线索始终参与排除。
@@ -91,7 +91,7 @@ python3 scripts/evaluate_replay.py authorized-held-out-results.jsonl
 
 ## 已知交付边界
 
-- iOS 12 → 16 是部署兼容性变更，虽然 Swift / ObjC 入口保留，低系统宿主仍需升级。
+- iOS 12 → 15.1 是部署兼容性变更，虽然 Swift / ObjC 入口保留，低系统宿主仍需升级。
 - 旧 virtualNumberMinimum 保留 API，但不参与实时会话计算；类型覆盖优先于显式通用次数，最后默认 3。换行同样只取当前会话配置，不再与旧全局配置 OR。
 - 外部自定义 DetecteEngineProtocol 实现明确不支持，通过 lastError 拒绝；保留协议签名不代表可加载旧 OCR 后端。
 - 单纯二维码与文本组合、非 secretSheet 的条码与文本组合明确拒绝。secretSheet 要求号码与条码同 ROI 同帧共同观察，避免跨面单拼接。
@@ -189,3 +189,32 @@ iOS 新增显式启动参数 --smartscanner-trace，仅在调试启用时每秒�
 场景指纹仍是启发式：持续曝光变化与同时发生的 OCR 漏检不能保证被区分为真实离框。新增合成时序不等于真实视频准确率或耐久验收。双端构建、原生回归及安装结果由本轮交付报告记录。
 
 本轮原生验证结果：iOS 6 项（含 12 张私有面单）、Android 4 项通过，双端 Release 构建与签名检查通过，Android 16 KB ELF／ZIP 结构检查通过。最新版已安装并启动于 iPhone XR 与 vivo V2278A；vivo 初次拒绝 USB 安装，用户允许后重试成功。交付包与本地 Maven 已同步更新。
+
+
+## 2026-11-23 iOS 可选 Google ML Kit 后端
+
+调用方通过 `ImageDetector(options:engine:)` 的 `.onnx` / `.google` 或原有 `engines:` 参数显式选择一个内建后端。GoogleEngine / GoogleEngineUpgrade 已恢复实际 ML Kit 实现，Google 依赖由 `/Google` subspec 可选引入，固定 GoogleMLKit 6.0.0；默认 `/ONNX` 不引入 ML Kit。Core 仍包含 ONNX 依赖和模型，选择 Google 时不运行或加载 ONNX 模型。
+
+ML Kit 的 iOS TextLine 没有置信度，文本返回 confidence=0、confidenceAvailable=false；阈值不应用于未知分数，始终按调用方配置的不同帧次数确认，不伪造高分直出。共用风险、换行与去重；ML Kit 全局串行，Google 路径不做 ONNX 局部重试。未集成 Google 时明确报 EngineUnavailable，多个后端报 UnsupportedEngine，不静默回退。ObjC 会话及内置扫描页也提供后端选择。
+
+验证：共享 Swift 核心 41 项通过。iOS 18.4 x86_64 模拟器上，双后端依赖组合的 10 项原生测试全部通过，包含实际 ML Kit 图片二维码、实际 ML Kit 视频帧文字输入和两帧确认、ONNX 模型及面单回放。恢复默认仅 ONNX 后，10 项中 8 项通过、Google 实际识别的 2 项因可选依赖未集成而跳过；明确报错和后端策略测试通过。最终示例依赖锁恢复为默认仅 ONNX。
+
+测试 target 改为只继承宿主搜索路径并设置 BUNDLE_LOADER，避免静态 ML Kit 在宿主与测试 bundle 中加载两份，造成 NSArray 文本类型转换崩溃。Google 条码测试现显式从主线程发起，验证 SDK 后台调用 results(in:)、方法先返回且主线程异步收到结果。此轮未改动 MobileExt，也未进行新增 Google 路径的真机性能与耐久验收；原有 secretSheet 同 ROI 约束保留。
+
+
+## 2026-11-23 最低部署版本调整为 iOS 15.1
+
+SmartScanner / SmartScannerObjc 两份 podspec、示例 Podfile、Pods 生成配置，以及示例 Project / App / Tests 的 Debug / Release 均统一为 15.1。ONNX Runtime 1.24.3 的 podspec 与 arm64 预编译库 MinimumOSVersion 均为 15.1；可选 GoogleMLKit 6.0.0 的依赖要求也满足此基线。README 与当前重构方案同步更新。
+
+同时接入 ONNX 和 Google 的 arm64 真机 Release 构建通过；产物 Info.plist 的 MinimumOSVersion 与 Mach-O LC_BUILD_VERSION 的 minos 均实查为 15.1。最终示例恢复默认仅 ONNX 的依赖锁。此记录证明部署配置和编译链接通过，不代表已在 iOS 15.1 系统真机上完成运行、性能或长时间扫描验收。MobileExt 宿主配置本轮未改动。
+
+以 15.1 为部署目标的默认 ONNX 原生回归在 iOS 18.4 x86_64 模拟器通过：8 项通过，可选 Google 的 2 项因未集成依赖跳过，0 失败。
+
+
+## 2026-11-23 Google 图片入口主线程安全修复
+
+公开 GoogleEngine.recognize(image:completion:) 使用全局串行队列 async 执行 ML Kit 同步识别，completion 异步回主线程。缺少 Google 依赖时的空结果回调保持相同异步约定。图片 completion 在协议和两个内建实现中标注 @escaping，调用标签和结果类型不变。视频扫描流程和 iOS 15.1 部署目标保持不变。
+
+原生回归显式在主线程直接调用 Google 图片入口，验证方法返回后才收到回调、回调在主线程、实际二维码内容正确且只完成一次；默认无 Google 依赖的构建另验证异步空结果回调。
+
+修复验证（iOS 18.4 x86_64 模拟器，部署目标 15.1）：双后端构建共 11 项，10 项通过、无 Google 依赖专用用例 1 项跳过；恢复默认 ONNX 后 9 项通过、真实 Google 识别 2 项跳过，两组均 0 失败。主线程真实 ML Kit 二维码与缺依赖异步回调用例分别在对应构建中通过。

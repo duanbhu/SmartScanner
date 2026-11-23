@@ -1,8 +1,8 @@
 # SmartScanner 2.0
 
-iOS / Android 全屏视频流号码扫描，文字识别统一使用 PP-OCRv6 Tiny ONNX + ONNX Runtime。支持手机号、隐私号、手机号加 3～4 位分机的虚拟号，以及独立的本地条码／二维码识别。
+iOS / Android 全屏视频流号码扫描，默认使用 PP-OCRv6 Tiny ONNX + ONNX Runtime；iOS 可由调用方选择真正的 Google ML Kit。支持手机号、隐私号、手机号加 3～4 位分机的虚拟号，以及独立的本地条码／二维码识别。
 
-部署基线为 iOS 16+、Android API 26+。当前代码尚未发布到远程 CocoaPods / Maven，使用本地集成或构建出的本地 Maven 仓库。
+部署基线为 iOS 15.1+、Android API 26+。当前代码尚未发布到 CocoaPods / Maven，iOS 可使用 Git 分支或本地集成，Android 使用构建出的本地 Maven 仓库。
 
 ## iOS
 
@@ -12,7 +12,29 @@ pod 'SmartScanner/ONNX', :path => '/path/to/SmartScanner'
 # pod 'SmartScannerObjc/ONNX', :path => '/path/to/SmartScanner'
 ```
 
-Swift / Objective-C 旧入口和 options rawValue 保留。`Apple`、`Google`、`Paddle` subspec 及旧引擎类名均为 ONNX 兼容别名；不再选择旧文字引擎。`Core` 也包含 ONNX，不再是无模型的轻量包。移除宿主自己声明的 DHPaddleLiteSDK、PaddleLiteiOS、ML Kit 文本识别依赖。
+Swift / Objective-C 旧入口和 options rawValue 保留。`Apple`、`Paddle` 及旧引擎类名为 ONNX 兼容别名；`GoogleEngine` / `GoogleEngineUpgrade` 则使用真正的 Google ML Kit。`Core` 包含 ONNX 模型与依赖。移除宿主自己声明的 DHPaddleLiteSDK、PaddleLiteiOS。
+
+需要 Google 时额外接入 `SmartScanner/Google`（ObjC 对应 `SmartScannerObjc/Google`），该可选 subspec 固定 GoogleMLKit 6.0.0，与现有 MobileExt 基线一致；仅 `/ONNX` 不引入 ML Kit。调用方在创建 detector 时选一个后端：
+
+```ruby
+pod 'SmartScanner/ONNX', :git => 'https://github.com/duanbhu/SmartScanner.git', :branch => 'codex/onnx-realtime-scanner'
+pod 'SmartScanner/Google', :git => 'https://github.com/duanbhu/SmartScanner.git', :branch => 'codex/onnx-realtime-scanner'
+```
+
+```swift
+// 可由调用方的配置决定，两个页面可以选择不同后端。
+let detector = ImageDetector(options: .virtualPhone, engine: .onnx)
+let privacyDetector = ImageDetector(options: .secretSheet, engine: .google)
+// 旧写法同样有效：ImageDetector(options: .secretSheet, engines: GoogleEngine(options: .secretSheet))
+```
+
+Google 未集成时选择它，`lastError` 返回 `SmartScanner.EngineUnavailable`；不自动回退。一次传入多个 engines 会报 `SmartScanner.UnsupportedEngine`，避免静默忽略调用方的选择。运行中切换应停止并替换 detector，旧票和待回调结果不迁移。`ScanItViewController` 在加载前设置 `recognitionEngine`；ObjC 会话可使用新增的 `initWithPreview:detectOptions:engine:`，枚举为 `SmartScannerRecognitionEngine`。
+
+ML Kit iOS 文本没有行置信度，Google 文本统一走配置的多帧确认；`DetectResult.confidenceAvailable` 为 false，文本置信度为 0 表示未知，置信度阈值仅应用于提供分数的 ONNX 文本。两种后端共用字段风险、换行、取消和连续去重；Google 的文字及条码识别均全局串行。`.secretSheet` 在两种后端都要求条码和号码在同一 ROI 内共同出现，不能直接沿用只覆盖号码的窄框。
+
+Google 的公开图片入口 `recognize(image:completion:)` 可直接从主线程调用，识别异步进入全局串行后台队列，completion 异步回到主线程；调用方式不变，不依赖调用方自行切换后台。`DetecteEngineProtocol` 的图片 completion 标注为 `@escaping`，支持方法返回后交付结果。
+
+可选 Google 构建验证：`cd Example && SMARTSCANNER_GOOGLE=1 pod install`；默认 `pod install` 保持仅 ONNX。
 
 ```swift
 let options: DetecteOptions = [.phoneNumber, .virtualNumber]

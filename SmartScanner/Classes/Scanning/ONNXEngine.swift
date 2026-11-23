@@ -18,7 +18,7 @@ public class ONNXEngine: NSObject, DetecteEngineProtocol {
         let options = self.options
         Task { _ = try? await scan(sampleBuffer, region: regionRect, options: options); await MainActor.run { handle(nil) } }
     }
-    public func recognize(image: UIImage, completion: (DetectResult) -> ()) {
+    public func recognize(image: UIImage, completion: @escaping (DetectResult) -> ()) {
         guard let cg = image.cgImage else { completion(DetectResult()); return }
         let codes = (try? Self.barcodes(cg, options: options)) ?? []
         completion(Self.result(codes))
@@ -45,19 +45,10 @@ public class ONNXEngine: NSObject, DetecteEngineProtocol {
             observation=ScanObservation(candidates:observation.candidates + (try Self.barcodes(options == .secretSheet ? cg : fullCG, options:options)),extensionBases:observation.extensionBases,fields:observation.fields,sourceLines:observation.sourceLines,imageBounds:observation.imageBounds,clippedBoxes:observation.clippedBoxes)
         }
         elapsed=ProcessInfo.processInfo.systemUptime*1000-started
-        return (observation, UIImage(cgImage: cg), elapsed, Self.fingerprint(cg))
+        return (observation, UIImage(cgImage: cg), elapsed, ScanImageAnalysis.fingerprint(cg))
     }
     func analyze(_ lines:[ScanLine], image:CGImage) -> ScanObservation {
-        let bounds=CGRect(x:0,y:0,width:image.width,height:image.height)
-        let scale=min(1,320/Double(image.width));let w=max(1,Int(Double(image.width)*scale)),h=max(1,Int(Double(image.height)*scale))
-        var bytes=[UInt8](repeating:255,count:w*h)
-        let rendered=bytes.withUnsafeMutableBytes { buffer -> Bool in
-            guard let c=CGContext(data:buffer.baseAddress,width:w,height:h,bitsPerComponent:8,bytesPerRow:w,space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue) else { return false }
-            c.draw(image,in:CGRect(x:0,y:0,width:w,height:h));return true
-        }
-        let clipped=rendered ? lines.filter { BoundaryPixels.clipped(bytes,width:w,height:h,box:CGRect(x:$0.box.minX*scale,y:$0.box.minY*scale,width:$0.box.width*scale,height:$0.box.height*scale)) }.map(\.box) : []
-        let horizontal=clipped.filter { BoundaryPixels.clipped(bytes,width:w,height:h,box:CGRect(x:$0.minX*scale,y:$0.minY*scale,width:$0.width*scale,height:$0.height*scale),includeVertical:false) }
-        return NumberParser.extract(lines,lineBreaks:lineBreaks,imageBounds:bounds,clippedBoxes:horizontal,verticalClippedBoxes:clipped.filter { !horizontal.contains($0) })
+        ScanImageAnalysis.analyze(lines, image:image, lineBreaks:lineBreaks)
     }
     func refine(_ image:CGImage, observation:ScanObservation, region:CGRect) async throws -> ScanObservation {
         let padding=max(8,region.height*0.35)
@@ -77,14 +68,6 @@ public class ONNXEngine: NSObject, DetecteEngineProtocol {
         let parsed=NumberParser.extract(retained+replacements,lineBreaks:lineBreaks,imageBounds:observation.imageBounds,clippedBoxes:observation.clippedBoxes)
         let codes=observation.candidates.filter { $0.kind == .barcode || $0.kind == .qrcode }
         return observation.reconcilingLocal(ScanObservation(candidates:parsed.candidates+codes,extensionBases:parsed.extensionBases,fields:parsed.fields,sourceLines:parsed.sourceLines,imageBounds:parsed.imageBounds,clippedBoxes:parsed.clippedBoxes))
-    }
-    private static func fingerprint(_ image: CGImage) -> SceneFingerprint {
-        var bytes = [UInt8](repeating: 0, count: 128)
-        let rendered = bytes.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(data: buffer.baseAddress, width: 16, height: 8, bitsPerComponent: 8, bytesPerRow: 16, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: 16, height: 8)); return true
-        }
-        return SceneFingerprint(values: rendered ? bytes.map { Double($0)/255 } : [])
     }
     private static func barcodes(_ cg: CGImage, options: DetecteOptions) throws -> [ScanCandidate] {
         let request = VNDetectBarcodesRequest()

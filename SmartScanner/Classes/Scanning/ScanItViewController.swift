@@ -32,6 +32,10 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
         case phone(options: DetecteOptions) // 手机号：仅限普通手机号、虚拟号， 扫描到哪个，就返回哪个
     }
     
+    /// 在页面加载前选择后端，默认 ONNX；Google 需要对应 subspec。
+    public var recognitionEngine: ScannerEngine = .onnx
+    public func makeDetector() -> ImageDetector { ImageDetector(options:[],engine:recognitionEngine) }
+
     let itType: ItType
     
     /// 返回结果时，是否需要自动获取图片， 默认为 false

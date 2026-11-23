@@ -71,7 +71,7 @@ extension CameraScanViewable {
         }
     }
     
-    /// 默认工厂方法：优先保持 Google 引擎兼容，未集成时自动回落到 Apple 引擎
+    /// 默认工厂使用 ONNX；调用方可实现 makeDetector 或提供 detector 选择 Google。
     public func makeDetector() -> ImageDetector {
         let options: DetecteOptions = []
         return makeSmartScannerDefaultDetector(options: options)
