@@ -170,3 +170,8 @@ vivo V2278A 是已有真机基线，还需覆盖最低系统设备和至少一�
 第三阶段：同步完成候选池、连续事件、重复抑制、单次兼容模式、生命周期、预置页、嵌入式接入和可选拍照/码识别；iOS 完成旧 API 适配，Android 完成 Kotlin/Java 示例。
 
 第四阶段：同一数据集下分别校准与验收、修复差异、准备 SDK 产物和迁移文档。交付检查同时包含两端；一端 Demo 可运行不视为双端正式版本完成。
+
+
+## 已落地：调用方选择识别后端
+
+当前实现允许文字后端 ONNX / Google ML Kit 与条码后端 ZXing / ML Kit 独立组合。调用入口为 `ScanSession.configure(configuration, ScannerEngine, BarcodeEngine)`，单次入口为 `ScanContract(ScannerEngine, BarcodeEngine)`。旧入口保留默认 ONNX + ZXing；条码实现依赖改为显式接入。`scanner-google`、`scanner-barcode`、`scanner-barcode-mlkit` 分别封装三个可选实现，`scanner-engine-api` 为公共接口。接入、失败行为和构建参数以 README 的 Android 部分为准。

@@ -6,7 +6,7 @@
 
 视频采集 → 扫描框坐标映射与裁图 → ONNX 文本检测及识别 → 同行聚合、相邻行接续 → 号码字段解析 → 历史字段风险校验 → 高分直出或多帧确认 → pending 校验 → 主线程结果回调 → 连续去重。
 
-两端使用同一套 PP-OCRv6 Tiny 检测和识别模型，两份 model-manifest.json 的四个 SHA-256 值一致。Android 文字识别走 ONNX Runtime CPU；iOS 默认相同，但调用方可额外集成 `/Google` 并选择真正的 ML Kit（见文末补充）。SDK 内仍保留隐私号、条码和二维码能力；当前两个实时 Demo 只启用手机号、虚拟转接号。
+两端使用同一套 PP-OCRv6 Tiny 检测和识别模型，两份 model-manifest.json 的四个 SHA-256 值一致。Android / iOS 默认文字识别走 ONNX Runtime CPU；调用方可分别通过 `scanner-google` / `/Google` 选择真正的 ML Kit（见文末补充）。SDK 内仍保留隐私号、条码和二维码能力；当前两个实时 Demo 只启用手机号、虚拟转接号。
 
 SDK 换行默认关闭，两个 Demo 均显式开启。全屏是相机预览范围，文字 OCR 输入仍是扫描框 ROI，不是每帧识别整个预览。
 
@@ -100,7 +100,7 @@ rescanCurrentTarget 清确认票和返回去重，但保留字段风险。stop �
 
 **诊断。** 普通启动均不写原始 OCR 图片／文本。iOS 通过 --smartscanner-trace 显式启用；Android 通过 SmartScannerTrace 日志开关启用。两端均记录处理后 Core、decision、票数、字段风险、cleanConfirmations 及最多 64 份每秒采样历史，另保留最新有文字 ROI 和阻止样本。文件写入独立队列，最多一份写任务在途，慢磁盘时丢弃新诊断采样。仅诊断模式持久化原始号码和图片。
 
-**其他解码。** 文字都走 ONNX；可选条码／二维码在 iOS 用 Vision，在 Android 用 ZXing。当前号码 Demo 未启用这些解码。
+**其他解码。** 文字默认 ONNX，可选 Google ML Kit；默认 iOS 条码／二维码用 Vision，选择 Google 后使用 ML Kit。Android 条码独立选择 ZXing 或 ML Kit。当前号码 Demo 未启用这些解码。
 
 ## 验证与尚未实现的目标
 
@@ -130,4 +130,18 @@ Google 的文本行框转换为同坐标的 ScanLine，使用相同字段解析�
 
 ML Kit 工厂实例可能共享，所有扫描和释放在一个全局串行队列执行，不让多个页面并发调用 results(in:)。Google 不执行 ONNX 的局部放大重试，后续正常帧继续观察；两种后端共同使用单帧在途、热状态节流、生命周期取消和去重。Google 未集成时选择它返回 EngineUnavailable，reset/retry 不会把它改成 ONNX。
 
-`.secretSheet` 的同 ROI 号码与条码要求保留。MobileExt 连扫模式须扩大 ROI；原有分步模式的 `.barcode` / `.phoneNumber` 切换继续支持。Google 后端没有承诺恢复原来全屏条码与窄 ROI 号码的跨区域拼接。Android 本轮保持 ONNX。
+`.secretSheet` 的同 ROI 号码与条码要求保留。MobileExt 连扫模式须扩大 ROI；原有分步模式的 `.barcode` / `.phoneNumber` 切换继续支持。Google 后端没有承诺恢复原来全屏条码与窄 ROI 号码的跨区域拼接。Android 已补齐独立的文字及条码后端选择，见下节。
+
+
+## Android 可选后端与独立条码模块
+
+`scanner-engine-api` 是不含识别实现的公共接口。文字为 ONNX（默认）或 `scanner-google`，条码为 `scanner-barcode`（ZXing）或 `scanner-barcode-mlkit`；后两者独立加载。相机、UI、聚合 SDK 不再传递依赖 ZXing。原条码用户需显式加入一个实现模块；仅识别文字不需要条码模块。
+
+调用 `session.configure(configuration, ScannerEngine.GOOGLE, BarcodeEngine.ZXING)` 可组合 Google OCR + ZXing；ONNX + ML Kit 条码、Google + ML Kit 也支持。单次 `ScanContract` 有对应两个构造参数，默认 ONNX + ZXing。未引入所选模块报 `EngineUnavailableException`，不会换后端；纯条码配置不检查或加载 OCR。
+
+ML Kit 中文 OCR 16.0.1 和条码 17.3.0 均为 bundled 离线模型。Android OCR 直接使用 Text.Line 的真实置信度及 ROI 坐标，共用 NumberParser / FieldTracker / ScanCore，高分直出和低分多帧确认均保留；不能套用 iOS Google 无置信度的策略。Google 不做 ONNX 局部重试。选择 Google 不会移除当前 SDK 的 ONNX 包体，但不会加载或运行 ONNX 模型。
+
+后端在单帧在途的 worker 上按需创建和释放；Google 同类推理跨会话串行。configure 切换任何一个实现都会创建新确认代次，旧帧和旧照片回调失效。secretSheet 继续要求所选 OCR 与条码在同一 ROI 同帧出现，不能跨不同后端或帧拼接结果。
+
+
+Android 的 `configure` 在主线程应用更新时解析未指定的文字／条码后端，再基于该选择检查依赖。后台连续提交配置按主线程队列顺序继承选择；只指定一种后端时，另一种保留队列中前一次已应用的值。输入配置仍在调用线程做快照与校验，Java 重载和 Kotlin 命名参数入口保留。

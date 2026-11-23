@@ -1,11 +1,11 @@
 # SmartScanner 2.0 实现与验证
 
-代码实现采用 iOS 15.1+ / Android API 26+、默认 PP-OCRv6 Tiny ONNX CPU 路径；iOS 另支持调用方选择可选 Google ML Kit。代码已有 Git 分支，未发布 CocoaPods / Maven，也没有经过生产准确率或长时真机验收。
+代码实现采用 iOS 15.1+ / Android API 26+、默认 PP-OCRv6 Tiny ONNX CPU 路径；两端另支持调用方选择可选 Google ML Kit。代码已有 Git 分支，未发布 CocoaPods / Maven，也没有经过生产准确率或长时真机验收。
 
 ## 已实现
 
 - iOS 原入口兼容，默认及 Apple/Paddle 别名使用 ONNX；Google subspec 可选接入真正的 ML Kit。两个 podspec 均移除 Lite，默认仅 ONNX 的依赖树不含 ML Kit。Core 现在也包含 ONNX。
-- Android scanner-core、scanner-onnx、scanner-camera、scanner-ui、scanner-barcode、scanner-sdk 六个模块，Kotlin / Java 示例，AAR + POM / Gradle metadata。
+- Android scanner-core、scanner-engine-api、scanner-onnx、scanner-google、scanner-camera、scanner-ui、scanner-barcode、scanner-barcode-mlkit、scanner-sdk 九个模块，Kotlin / Java 示例，AAR + POM / Gradle metadata。
 - 全屏预览、可配置 ROI、单推理在途、初始 200 ms 节流、模型复用、主线程回调、生命周期取消和热状态调频。
 - 三类号码提取、候选独立置信度、严格阈值、不同帧计票、按类型次数、自适应窗口、字段解析、分机线索、歧义阻止、连续去重和显式重扫。示例仅启用 phone / virtual，隐私线索始终参与排除。
 - session / generation / frame 标记；pending 事件在实际回调前才提交 delivered；暂停、重置、无接收者、拍照等待取消不误登记成功。
@@ -218,3 +218,25 @@ SmartScanner / SmartScannerObjc 两份 podspec、示例 Podfile、Pods 生成配
 原生回归显式在主线程直接调用 Google 图片入口，验证方法返回后才收到回调、回调在主线程、实际二维码内容正确且只完成一次；默认无 Google 依赖的构建另验证异步空结果回调。
 
 修复验证（iOS 18.4 x86_64 模拟器，部署目标 15.1）：双后端构建共 11 项，10 项通过、无 Google 依赖专用用例 1 项跳过；恢复默认 ONNX 后 9 项通过、真实 Google 识别 2 项跳过，两组均 0 失败。主线程真实 ML Kit 二维码与缺依赖异步回调用例分别在对应构建中通过。
+
+
+## Android OCR 与条码后端独立选择
+
+新增 `scanner-engine-api`、`scanner-google`（bundled 中文 OCR 16.0.1）、`scanner-barcode-mlkit`（bundled 条码 17.3.0）。现有 `scanner-barcode` 封装 ZXing。相机和聚合 SDK 不再强制依赖条码实现，使用条码的宿主需显式添加所选模块；只识别号码不需要添加。Maven POM 实查：Google OCR 不含 ML Kit 条码依赖、ML Kit 条码不含 OCR 或 ZXing、ZXing 模块不含 ML Kit。
+
+`ScanSession.configure` 和 `ScanContract` 可分别选择文字与条码后端；旧调用入口及结果结构保持。选择缺失模块明确报 EngineUnavailableException，stop/start、rescan 和默认 configure 不会悄悄回退。切换后端取消旧代次，后台串行释放旧实现。纯条码不检查或加载文字后端。Android Google 使用实际行置信度，保留高分直出／低分 N 帧；Google 不进入 ONNX 局部复识别。
+
+Android API 34 arm64 模拟器原生回归：同时安装 Google OCR 和 ML Kit 条码时，共 10 项，8 项通过、缺依赖专用 2 项跳过；默认 ONNX + ZXing 时同为 10 项，8 项通过、需要 Google 的 2 项跳过，均 0 失败。覆盖真实 OCR 的两帧确认、连续去重、换号、引擎切换时旧票隔离及在途帧取消；ZXing / ML Kit 的 QR 与 Code128；ONNX / Google 与 ZXing / ML Kit 四种组合的同 ROI 隐私面单交付。隐私星号数量按各模型输出规范化，不假定 OCR 一定返回原来的四个星号。原有可选私有面单语料未注入此轮新建模拟器，不能将未执行的图片分支视作回放通过。
+
+JVM 核心 41 项既有测试保持通过。Kotlin / Java 默认与可选后端的 Debug / R8 Release 构建、本地九模块 Maven 产物生成通过；Google OCR 与 ML Kit 条码的反射类在 R8 mapping 中保留。包含两个 ML Kit 模块的 Java arm64 Release APK 已通过全部 native ELF / ZIP 16 KB 对齐结构检查。
+
+本轮验证为模拟器合成图与构建检查；未连接物理 Android 设备，未完成新后端的真实手持面单准确率、温控和长时间耐久验收。旧版本真机记录不代替此轮验收。
+
+
+## Android 后台连续配置的后端选择修复
+
+`ScanSession.configure` 不再在调用线程读取当前后端作为默认参数，而在主线程依次应用配置时解析未指定的后端，并在同一处检查所选依赖。只切文字后端保留当前条码后端，只切条码后端保留当前文字后端；缺依赖时依然明确报错，不回退。输入配置的快照和同步校验保留，Java 方法重载和 Kotlin 命名参数兼容。
+
+新增 `BackendConfigurationTest` 五项确定性时序测试：主线程暂不处理更新，后台连续排队后再验证最终选择。覆盖完整隐式重配、只指定文字、只指定条码、纯条码保持 ML Kit，以及初始默认值。修改前首批四项中三项失败，分别观察到 GOOGLE 被改回 ONNX、MLKIT 被改回 ZXING；修复后五项均通过。
+
+API 34 arm64 模拟器完整原生回归：可选 Google OCR + ML Kit 条码组合，以及默认 ONNX + ZXing 组合，各 15 项、13 项通过、2 项条件跳过，0 失败。Kotlin / Java Debug、R8 Release 与九模块本地 Maven 发布构建通过。此轮不包含新的真机验收。

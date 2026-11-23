@@ -1,6 +1,6 @@
 # SmartScanner 2.0
 
-iOS / Android 全屏视频流号码扫描，默认使用 PP-OCRv6 Tiny ONNX + ONNX Runtime；iOS 可由调用方选择真正的 Google ML Kit。支持手机号、隐私号、手机号加 3～4 位分机的虚拟号，以及独立的本地条码／二维码识别。
+iOS / Android 全屏视频流号码扫描，默认使用 PP-OCRv6 Tiny ONNX + ONNX Runtime；两端可由调用方选择真正的 Google ML Kit。支持手机号、隐私号、手机号加 3～4 位分机的虚拟号，以及独立的本地条码／二维码识别。
 
 部署基线为 iOS 15.1+、Android API 26+。当前代码尚未发布到 CocoaPods / Maven，iOS 可使用 Git 分支或本地集成，Android 使用构建出的本地 Maven 仓库。
 
@@ -92,7 +92,13 @@ JAVA_HOME=/path/to/jdk17 bash ./gradlew :sample-kotlin:assembleDebug :sample-jav
 
 ```kotlin
 implementation("com.smartscanner:scanner-sdk:2.0.0")
+// 条码／二维码实现按需接入；仅识别号码时都可以不加。
+implementation("com.smartscanner:scanner-barcode:2.0.0") // ZXing
+// implementation("com.smartscanner:scanner-barcode-mlkit:2.0.0") // ML Kit 条码
+// implementation("com.smartscanner:scanner-google:2.0.0") // ML Kit 中文 OCR
 ```
+
+`scanner-sdk` 不强制依赖条码实现。原先使用条码／二维码的宿主需显式加入 `scanner-barcode`（ZXing）或 `scanner-barcode-mlkit`（ML Kit），也可以同时加入并由调用方选择。`scanner-google` 仅包含文字后端，不会带入 ML Kit 条码；`scanner-barcode-mlkit` 不带入 OCR 或 ZXing。仅识别号码时不会加载条码后端。
 
 不能仅复制 scanner-sdk 的聚合 AAR；必须保留传递依赖。正式示例 Release 只打包 arm64-v8a；Debug 支持 arm64-v8a / x86_64。宿主也应设置自己的 ABI 过滤；本次未验收 32 位设备。
 
@@ -103,7 +109,7 @@ val config = ScanConfiguration().apply {
     minimumConfirmations = 3
     supportsLineBreaks = true
 }
-if (!model.session.isConfigured) model.session.configure(config)
+if (!model.session.isConfigured) model.session.configure(config, ScannerEngine.ONNX, BarcodeEngine.ZXING)
 model.session.resultListener = ScanResultListener { result -> consume(result) }
 scannerView.bind(this, model.session) // 先请求并获得 CAMERA 权限
 ```
@@ -113,10 +119,16 @@ ScannerViewModel model = new ViewModelProvider(this).get(ScannerViewModel.class)
 ScanConfiguration config = new ScanConfiguration();
 config.setMinimumConfirmations(3);
 config.setSupportsLineBreaks(true);
-model.getSession().configure(config);
+model.getSession().configure(config, ScannerEngine.ONNX, BarcodeEngine.ZXING);
 model.getSession().setResultListener(result -> consume(result));
 scannerView.bind(this, model.getSession());
 ```
+
+文字后端用 `ScannerEngine.ONNX` / `GOOGLE`，条码后端用 `BarcodeEngine.ZXING` / `MLKIT`，两项独立，例如 `session.configure(config, ScannerEngine.ONNX, BarcodeEngine.MLKIT)`。原有 `configure(config)` 入口保留，首次默认 ONNX + ZXing，后续保留主线程实际应用该次配置时的选择；后台连续配置不会读取旧默认值。`ScanSession(context, engine, codeEngine)` 和 `ScanContract(engine, barcodeEngine)` 同样支持选择，Kotlin 默认参数与 Java 重载均可用。
+
+选择未集成的后端时，`lastError` 为 `EngineUnavailableException`，扫描暂停且不自动回退；仅检查当前配置实际使用的后端，纯条码不要求 OCR 模块。换引擎需重新 `configure`，会取消旧帧、清除候选票和待交付结果，并在后台释放旧实现。Google OCR 使用 bundled 中文模型 16.0.1；ML Kit 条码使用 bundled 模型 17.3.0，首用不等待模型下载。Android Google 提供真实行置信度，继续采用高分直出／低分多帧确认；iOS Google 无行置信度，统一多帧确认。两端 Google 都不做 ONNX 局部复识别。
+
+构建示例时默认打包 ZXing、不打包 ML Kit。添加 `-PsmartscannerGoogle=true` 打包可选 OCR，`-PsmartscannerMLKitBarcode=true` 改为打包 ML Kit 条码模块；可同时启用。打包和运行时选择独立，使用该条码构建时需设置 `barcodeEngine=MLKIT`。示例启动 Intent 的 `recognitionEngine`、`barcodeEngine` 可设置枚举名称，业务接入使用上述 API。
 
 连续回调用宿主中的 `ScannerView`；单次弹出用 `ScanContract` / `ScannerActivity`，ActivityResult 只返回一次。宿主销毁旧 View 时 unbind 并清除捕获 Activity 的 listener；保留的 ViewModel 持有模型和确认状态，不持有旧 View。进程死亡重新开始会话。
 
