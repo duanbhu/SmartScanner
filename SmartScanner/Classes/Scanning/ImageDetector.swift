@@ -31,6 +31,218 @@ public protocol DetecteEngineProtocol {
     func recognize(image: UIImage, completion: (DetectResult) -> ())
 }
 
+@objc(SmartScannerImageDetector)
+public class ImageDetector: NSObject {
+    public typealias CompletionHandler = (DetectResult) -> Void
+    var detecteOptions: DetecteOptions
+    private let engine: ONNXEngine
+    private var callback: CompletionHandler?
+    private var configuration = ScanConfiguration()
+    private var activeConfiguration = ScanConfiguration()
+    private var core: ScanCore?
+    private var active = true
+    private var stopped = false
+    private var manualPause = false
+    private var busy = false
+    private var lastDispatch = -Double.infinity
+    private let admission = NSLock()
+    private var admitted = false
+    private var latestCaptured = -Double.infinity
+    private let retryBudget = LocalRetryBudget()
+    private var cleanupTimer: Timer?
+    private var observers: [NSObjectProtocol] = []
+    private var previousStatus = ""
+    private var failures = 0
+    // Explicit local debugging only; normal SDK use persists no OCR text or images.
+    private let traceEnabled = ProcessInfo.processInfo.arguments.contains("--smartscanner-trace")
+    private var lastTrace = -Double.infinity
+    private let traceQueue = DispatchQueue(label:"SmartScanner.LocalTrace",qos:.utility)
+    private var traceBusy=false
+    private var traceHistory: [[String:Any]] = []
+    private func trace(_ observation:ScanObservation, image:UIImage?, ticket:ScanTicket, event:ScanEvent?, now:Double) {
+        guard traceEnabled,!traceBusy,now-lastTrace>=1000,let core=core else { return };lastTrace=now;traceBusy=true
+        func box(_ b:CGRect)->[Double] { [Double(b.minX),Double(b.minY),Double(b.width),Double(b.height)] }
+        let row:[String:Any] = ["frame":ticket.frame,"latencyMs":now-ticket.capturedMs,"eventCreated":event != nil,"core":core.diagnosticState,
+            "lines":observation.sourceLines.map { ["text":$0.text,"confidence":$0.confidence,"box":box($0.box)] },
+            "fields":observation.fields.map { ["hint":$0.baseHint,"risks":$0.risks.map(\.rawValue).sorted(),"privacyOnly":$0.privacyOnly,"anchor":box($0.anchor),"values":$0.candidates.map(\.value)] }]
+        let meaningful = !observation.sourceLines.isEmpty
+        traceQueue.async { [self] in
+            defer { DispatchQueue.main.async { self.traceBusy=false } }
+            let directory=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("scanner-trace")
+            do {
+                try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+                traceHistory.append(row);if traceHistory.count>64 { traceHistory.removeFirst() }
+                try JSONSerialization.data(withJSONObject:traceHistory,options:[.sortedKeys]).write(to:directory.appendingPathComponent("history.json"),options:.atomic)
+                if meaningful && (row["core"] as? [String:Any])?["status"] as? String == "fieldIncomplete" {
+                    let name = observation.candidates.isEmpty ? "blocked" : "blocked-candidate"
+                    try JSONSerialization.data(withJSONObject:row,options:[.sortedKeys]).write(to:directory.appendingPathComponent(name+".json"),options:.atomic)
+                    try image?.pngData()?.write(to:directory.appendingPathComponent(name+".png"),options:.atomic)
+                }
+                if meaningful {
+                    try JSONSerialization.data(withJSONObject:row,options:[.sortedKeys]).write(to:directory.appendingPathComponent("observation.json"),options:.atomic)
+                    try image?.pngData()?.write(to:directory.appendingPathComponent("roi.png"),options:.atomic)
+                }
+            } catch { }
+        }
+    }
+    @objc public private(set) var lastError: NSError?
+    public var onStatus: ((String) -> Void)?
+    public var onDiagnostic: (([String: Any]) -> Void)?
+    /// Optional asynchronous photo preparation. Delivery remains cancellable until this returns.
+    public var prepareResult: ((DetectResult, @escaping () -> Void) -> Void)?
+    public var hasResultReceiver: (() -> Bool)?
+
+    public init(options: DetecteOptions, engines: DetecteEngineProtocol...) {
+        detecteOptions = options
+        engine = engines.compactMap { $0 as? ONNXEngine }.first ?? ONNXEngine(options: options)
+        super.init()
+        if engines.contains(where: { !($0 is ONNXEngine) }) {
+            lastError = NSError(domain: "SmartScanner.UnsupportedEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: "Only built-in ONNX engines are supported"])
+            active = false
+        }
+        rebuild()
+        cleanupTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.core?.cleanup(nowMs: ProcessInfo.processInfo.systemUptime*1000) }
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.suspend() })
+        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, !self.manualPause, !self.stopped, ProcessInfo.processInfo.thermalState != .critical else { return }; self.active = true
+        })
+        observers.append(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            if ProcessInfo.processInfo.thermalState == .critical { self.suspend(); self.status("thermalPaused") }
+            else if !self.manualPause && !self.stopped && UIApplication.shared.applicationState == .active { self.active = true; self.status("scanning") }
+        })
+    }
+    deinit { cleanupTimer?.invalidate(); observers.forEach { NotificationCenter.default.removeObserver($0) } }
+    private func main(_ work: @escaping () -> Void) { if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) } }
+    private func rebuild() {
+        guard !detecteOptions.isEmpty else { core = nil; return }
+        do {
+            if lastError?.domain != "SmartScanner.UnsupportedEngine" { lastError = nil }
+            activeConfiguration = configuration.copy() as! ScanConfiguration
+            let settings = activeConfiguration.snapshot(detecteOptions)
+            if let core = core { try core.reset(settings: settings) } else { core = try ScanCore(settings: settings) }
+            engine.lineBreaks = settings.lineBreaks
+        } catch { lastError = error as NSError; active = false; status("invalidConfiguration") }
+    }
+    @objc public func setConfiguration(_ configuration: ScanConfiguration) {
+        let snapshot = configuration.copy() as! ScanConfiguration
+        main { self.configuration = snapshot; self.rebuild() }
+    }
+    @discardableResult public func completion(_ completion: @escaping CompletionHandler) -> Self { main { self.callback = completion }; return self }
+    public func recognize(sampleBuffer: CMSampleBuffer, regionRect: CGRect) {
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds*1000
+        let captured = pts.isFinite && pts > 0 ? pts : ProcessInfo.processInfo.systemUptime*1000
+        admission.lock(); latestCaptured=max(latestCaptured,captured)
+        guard !admitted else { admission.unlock(); return }; admitted = true; admission.unlock()
+        main { [self] in
+            guard active, lastError == nil, let core = core, !core.completed, !busy,
+                  captured-lastDispatch >= interval else { releaseAdmission(); return }
+            busy = true; lastDispatch = captured
+            let ticket = core.ticket(capturedMs: captured); let options = detecteOptions
+            Task.detached { [self] in
+                do {
+                    let output = try await engine.scan(sampleBuffer, region: regionRect, options: options)
+                    await MainActor.run { self.finish(output, ticket: ticket) }
+                } catch {
+                    await MainActor.run {
+                        if self.core?.accepts(ticket) == true && self.active {
+                            self.failures += 1
+                            if self.failures >= 5 { self.lastError = error as NSError; self.suspend(); self.status("failed") } else { self.status("frameFailed") }
+                        }
+                        self.busy = false; self.releaseAdmission()
+                    }
+                }
+            }
+        }
+    }
+    private var interval: Double {
+        let thermal = ProcessInfo.processInfo.thermalState
+        return max(activeConfiguration.recognitionIntervalMs, thermal == .serious ? 500 : (thermal == .fair ? 300 : 0))
+    }
+    private func releaseAdmission() { admission.lock(); admitted = false; admission.unlock() }
+    private func finish(_ output: (ScanObservation, UIImage?, Double, SceneFingerprint), ticket: ScanTicket) {
+        guard active, let core=core,core.accepts(ticket) else { busy=false;releaseAdmission();return }
+        let now=ProcessInfo.processInfo.systemUptime*1000
+        retryBudget.recordRegular(output.2)
+        core.observeRisks(output.0,ticket:ticket,nowMs:now)
+        admission.lock();let newer=latestCaptured>ticket.capturedMs && latestCaptured-lastDispatch>=interval;admission.unlock()
+        if let request=core.retryRequest(),let image=output.1?.cgImage,
+           let deadline=retryBudget.deadline(captured:ticket.capturedMs,now:now,maxAge:activeConfiguration.maxFrameAgeMs,
+                                            thermalAllowed:ProcessInfo.processInfo.thermalState == .nominal || ProcessInfo.processInfo.thermalState == .fair,newerFrameReady:newer),
+           core.reserveRetry(request) {
+            Task.detached { [self] in
+                let start=now
+                let refined=try? await engine.refine(image,observation:output.0,region:request.box)
+                let ended=ProcessInfo.processInfo.systemUptime*1000
+                await MainActor.run {
+                    self.retryBudget.recordLocal(ended-start)
+                    let valid=self.active && self.core?.accepts(ticket)==true && self.core?.acceptsRetry(request)==true && ended<=deadline
+                    self.complete((valid ? (refined ?? output.0) : output.0,output.1,output.2+(ended-start),output.3),ticket:ticket)
+                }
+            }
+            return
+        }
+        complete(output,ticket:ticket)
+    }
+    private func complete(_ output:(ScanObservation,UIImage?,Double,SceneFingerprint),ticket:ScanTicket) {
+        defer { busy = false; releaseAdmission() }
+        guard active, let core = core, core.accepts(ticket) else { return }
+        failures = 0
+        let now = ProcessInfo.processInfo.systemUptime*1000
+        let observation = output.0
+        let event = core.consume(observation, ticket: ticket, nowMs: now, actualIntervalMs: interval, scene:output.3)
+        trace(observation,image:output.1,ticket:ticket,event:event,now:now)
+        status(core.processingLimited ?? "scanning")
+        onDiagnostic?(["frameID": ticket.frame, "latencyMs": now-ticket.capturedMs, "inferenceMs": output.2, "windowMs": core.effectiveWindowMs, "candidateCount": core.candidateCount])
+        guard active, core.accepts(ticket), let event = event else { return }
+        let result = ONNXEngine.result(event.candidates)
+        result.eventID = event.id.uuidString
+        if activeConfiguration.includeROISnapshot { result.cropImage = output.1 }
+        let deliver: () -> Void = { [weak self] in
+            self?.main { [weak self] in
+                guard let self = self, self.active, self.callback != nil, self.hasResultReceiver?() != false,
+                      let core = self.core, core.deliver(event.id) != nil else { self?.core?.cancel(event.id); return }
+                result.eventID = event.id.uuidString; result.confidence = event.candidates.map(\.confidence).min() ?? 0
+                result.confirmationCount = event.hits; result.confirmationMethod = event.method
+                self.callback?(result)
+            }
+        }
+        if let prepare = prepareResult {
+            prepare(result, deliver)
+            DispatchQueue.main.asyncAfter(deadline: .now()+2) { deliver() }
+        } else {
+            // A queued result can be cancelled by lifecycle changes before the callback begins.
+            DispatchQueue.main.async(execute: deliver)
+        }
+    }
+    func isResultPending(_ result: DetectResult) -> Bool {
+        guard let id = result.eventID.flatMap(UUID.init(uuidString:)) else { return false }
+        return core?.isPending(id) == true
+    }
+    private func status(_ value: String) { if previousStatus != value { previousStatus = value; onStatus?(value) } }
+    private func suspend() { active = false; core?.invalidate(); status("paused") }
+    @objc public func start() { main {
+        guard self.lastError == nil else { return }
+        if self.stopped { self.core?.invalidate(resetDelivered: true, newSession: true); self.retryBudget.resetSession(); self.stopped = false }
+        self.manualPause = false; self.active = ProcessInfo.processInfo.thermalState != .critical; self.status("scanning")
+    } }
+    @objc public func pause() { main { self.manualPause = true; self.suspend() } }
+    @objc public func retry() { main { guard self.lastError?.domain != "SmartScanner.UnsupportedEngine" else { return }; self.rebuild(); guard self.lastError == nil else { return }; self.failures = 0; self.start() } }
+    @objc public func resume() { start() }
+    @objc public func stop() { main { self.stopped = true; self.suspend(); self.status("stopped") } }
+    @objc public func rescanCurrentTarget() { main { self.core?.invalidate(resetDelivered: true) } }
+    public func reset(detecteOptions: DetecteOptions) { main {
+        self.detecteOptions = detecteOptions; self.rebuild(); self.engine.reset(detecteOptions: detecteOptions)
+    } }
+    public func releaseResources() { stop(); engine.releaseResources() }
+    public func recognize(image: UIImage, completion: @escaping (DetectResult) -> ()) {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            engine.recognize(image: image) { result in DispatchQueue.main.async { completion(result) } }
+        }
+    }
+}
+
 public extension DetecteEngineProtocol {
     func releaseResources() {}
 }
@@ -64,14 +276,14 @@ public struct DetecteOptions: OptionSet {
 }
 
 @objc(SmartScannerDetectorConfig)
-public class DetectorConfig: NSObject {
+@objcMembers public class DetectorConfig: NSObject {
     
     public static let shared: DetectorConfig = .init()
     
-    /// 是否支持换行，仅对识别手机号、虚拟号，在识别区域小时可设置true  (TODO)
+    /// 兼容旧 API；实时扫描请使用 ScanConfiguration.supportsLineBreaks。
     public var isSupportLineBreaks = false
     
-    /// 虚拟号， 一个识别周期内，重复出现次数达到minimum，则认为识别成功
+    /// 兼容旧 API；实时扫描请使用 ScanConfiguration.virtualConfirmations。
     public var virtualNumberMinimum = 2
     
     /// 是否开启打印日志， 默认为false
@@ -80,198 +292,5 @@ public class DetectorConfig: NSObject {
     static func logPrint(_ text: String) {
         guard shared.logEnabled else { return }
         debugPrint(text)
-    }
-}
-
-@objc(SmartScannerImageDetector)
-public class ImageDetector: NSObject {
-    
-    public typealias CompletionHandler = (DetectResult) -> ()
-    
-    /// 检测目标的选项， 如条形码、手机号、隐私号...
-    var detecteOptions: DetecteOptions
-    
-    /// 识别引擎：谷歌MLKit、苹果原生
-    let engines: [DetecteEngineProtocol]
-    
-    /// 识别结果
-    private var completion: CompletionHandler? = nil
-    
-    /// 识别返回的元素集合
-    private var response = RecognitionResponse()
-    
-    // MARK: - init
-    public init(options: DetecteOptions, engines: DetecteEngineProtocol...) {
-        self.engines = engines
-        self.detecteOptions = options
-        
-        for engine in engines {
-            engine.response(&response)
-        }
-    }
-    
-    public func recognize(sampleBuffer: CMSampleBuffer, regionRect: CGRect) {
-        for engine in engines {
-            engine.recognize(sampleBuffer: sampleBuffer, regionRect: regionRect, handle: handle)
-        }
-    }
-    
-    /// 识别图片， 目前仅处理条码、二维码识别
-    public func recognize(image: UIImage, completion: @escaping (DetectResult) -> ()) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            for engine in self.engines {
-                engine.recognize(image: image) { ret in
-                    DispatchQueue.main.async {
-                        completion(ret)
-                    }
-                }
-            }
-        }
-    }
-    
-    private func handle(_ image: UIImage?) {
-        highConfidenceDirectHandle(image)
-        handleOfSecretSheet(image)
-        onlyBarcodeHandle()
-        virtualPhoneHandle()
-        onlyPhoneHandle()
-        onlyQrcodeHandle()
-        allCodeHandle()
-    }
-    
-    private func stop(of result: DetectResult) {
-        response.cleanAll()
-        DispatchQueue.main.async { [self] in
-            completion?(result)
-        }
-    }
-    
-    @discardableResult
-    public func completion(_ completion: @escaping CompletionHandler) -> Self {
-        self.completion = completion
-        return self
-    }
-    
-    /// 重置识别目标类型
-    /// - Parameter detecteOptions: 识别类型
-    public func reset(detecteOptions: DetecteOptions) {
-        self.detecteOptions = detecteOptions
-        response.cleanAll()
-        engines.forEach {
-            $0.reset(detecteOptions: detecteOptions)
-        }
-    }
-    
-    public func releaseResources() {
-        engines.forEach { $0.releaseResources() }
-    }
-}
-
-extension ImageDetector {
-    private func highConfidenceDirectHandle(_ image: UIImage?) {
-        guard let direct = response.highConfidenceDirectResult else { return }
-        
-        if detecteOptions == .phoneNumber, let phone = direct.phone {
-            stop(of: .init(phone: phone, cropImage: direct.cropImage ?? image))
-            return
-        }
-        if detecteOptions == .privacyNumber, let privacy = direct.privacyNumber {
-            stop(of: .init(privacyNumber: privacy, cropImage: direct.cropImage ?? image))
-            return
-        }
-        if detecteOptions == .virtualNumber, let virtual = direct.virtualNumber {
-            stop(of: .init(virtualNumber: virtual, cropImage: direct.cropImage ?? image))
-            return
-        }
-        if detecteOptions == .virtualPhone, let virtual = direct.virtualNumber {
-            stop(of: .init(virtualNumber: virtual, cropImage: direct.cropImage ?? image))
-            return
-        }
-    }
-    
-    /// 隐私面单  - 识别单号+手机号/隐私号
-    private func handleOfSecretSheet(_ image: UIImage?) {
-        guard detecteOptions == .secretSheet else { return }
-        // 先获取单号
-        guard let barcode = response.barCountedSet.mostElement(max: 2) else { return }
-
-        if let phone = response.phoneCountedSet.mostElement(max: 2) {
-            let ret = DetectResult(
-                barcode: barcode,
-                phone: phone,
-                cropImage: image
-            )
-            stop(of: ret)
-        }
-        
-        // 隐私号
-        if let privacy = response.privacyCountedSet.mostElement(max: 2) {
-            stop(of: .init(
-                barcode: barcode,
-                privacyNumber: privacy,
-                cropImage: image
-            ))
-        }
-    }
-    
-    /// 仅需要单号
-    private func onlyBarcodeHandle() {
-        guard detecteOptions == .barcode else { return }
-        guard let barcode = response.barCountedSet.mostElement(max: 2) else { return }
-        stop(of: .init(
-            barcode: barcode
-        ))
-    }
-    
-    /// 仅需要手机号
-    private func onlyPhoneHandle() {
-        guard detecteOptions == .phoneNumber else { return }
-        guard let phone = response.phoneCountedSet.mostElement(max: 3) else { return }
-        stop(of: .init(
-            phone: phone
-        ))
-    }
-    
-    /// 虚拟号+手机号
-    private func virtualPhoneHandle() {
-        guard detecteOptions == .virtualPhone else { return }
-        if let virtual = response.virtualCountedSet.mostElement(max: DetectorConfig.shared.virtualNumberMinimum) {
-            // 仅识别出虚拟号
-            let ret = DetectResult(
-                virtualNumber: virtual
-            )
-            stop(of: ret)
-        } else if let phone = response.phoneCountedSet.mostElement(max: 2) {
-            let ret = DetectResult(
-                phone: phone
-            )
-            stop(of: ret)
-        }
-    }
-    
-    /// 仅需要二维码
-    private func onlyQrcodeHandle() {
-        guard detecteOptions == .qrcode else { return }
-        guard let qrcode = response.qrCountedSet.mostElement(max: 2) else { return }
-        stop(of: .init(
-            qrcode: qrcode
-        ))
-    }
-    
-    /// 条形码与二维码
-    private func allCodeHandle() {
-        guard detecteOptions == .allcode else { return }
-        
-        if let qrcode = response.barCountedSet.mostElement(max: 2) {
-            stop(of: .init(
-                barcode: qrcode
-            ))
-        }
-        
-        if let qrcode = response.qrCountedSet.mostElement(max: 2) {
-            stop(of: .init(
-                qrcode: qrcode
-            ))
-        }
     }
 }

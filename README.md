@@ -1,143 +1,119 @@
-# SmartScanner
+# SmartScanner 2.0
 
-[![CI Status](https://img.shields.io/travis/duanbhu/SmartScanner.svg?style=flat)](https://travis-ci.org/duanbhu/SmartScanner)
-[![Version](https://img.shields.io/cocoapods/v/SmartScanner.svg?style=flat)](https://cocoapods.org/pods/SmartScanner)
-[![License](https://img.shields.io/cocoapods/l/SmartScanner.svg?style=flat)](https://cocoapods.org/pods/SmartScanner)
-[![Platform](https://img.shields.io/cocoapods/p/SmartScanner.svg?style=flat)](https://cocoapods.org/pods/SmartScanner)
+iOS / Android 全屏视频流号码扫描，文字识别统一使用 PP-OCRv6 Tiny ONNX + ONNX Runtime。支持手机号、隐私号、手机号加 3～4 位分机的虚拟号，以及独立的本地条码／二维码识别。
 
-## Example
+部署基线为 iOS 16+、Android API 26+。当前代码尚未发布到远程 CocoaPods / Maven，使用本地集成或构建出的本地 Maven 仓库。
 
-To run the example project, clone the repo, and run `pod install` from the Example directory first.
-
-## Requirements
-
-## Installation
-
-SmartScanner is available through [CocoaPods](https://cocoapods.org). To install
-it, simply add the following line to your Podfile:
+## iOS
 
 ```ruby
-pod 'SmartScanner'
+pod 'SmartScanner/ONNX', :path => '/path/to/SmartScanner'
+# Objective-C 工程二选一：
+# pod 'SmartScannerObjc/ONNX', :path => '/path/to/SmartScanner'
 ```
 
-`SmartScanner` 默认集成 `Core + Google`。
+Swift / Objective-C 旧入口和 options rawValue 保留。`Apple`、`Google`、`Paddle` subspec 及旧引擎类名均为 ONNX 兼容别名；不再选择旧文字引擎。`Core` 也包含 ONNX，不再是无模型的轻量包。移除宿主自己声明的 DHPaddleLiteSDK、PaddleLiteiOS、ML Kit 文本识别依赖。
 
-### Swift 按需集成
-
-只使用相机采集、扫描框 UI、资源和桥接能力，不接入识别引擎：
-
-```ruby
-pod 'SmartScanner/Core'
+```swift
+let options: DetecteOptions = [.phoneNumber, .virtualNumber]
+let detector = ImageDetector(options: options, engines: ONNXEngine(options: options))
+let config = ScanConfiguration()
+config.minimumConfirmations = 3
+config.mode = .continuous
+config.supportsLineBreaks = true // 需要识别折行号码时启用
+// 需要按类型覆盖时设置 phoneConfirmations / privacyConfirmations / virtualConfirmations。
+detector.setConfiguration(config)
+detector.completion { result in
+    // 主线程。手机号不会因为停留在框内而按固定时间重复返回。
+    consume(result)
+}
+cameraCapturer.outputSampleBuffer { buffer, region in
+    detector.recognize(sampleBuffer: buffer, regionRect: region)
+}
+cameraCapturer.onRegionChange = { [weak detector] in detector?.rescanCurrentTarget() }
+detector.start()
+cameraCapturer.start()
 ```
 
-使用苹果原生识别引擎：
-
-```ruby
-pod 'SmartScanner/Apple'
-```
-
-使用 Google ML Kit 识别引擎：
-
-```ruby
-pod 'SmartScanner/Google'
-```
-
-使用 Paddle 识别引擎（需同时声明 Paddle SDK 源）：
-
-```ruby
-pod 'DHPaddleLiteSDK', :git => 'https://github.com/duanbhu/DHPaddleLiteSDK.git', :branch => 'main'
-pod 'SmartScanner/Paddle'
-```
-
-本地 Example 已接入 PP-OCRv6 Tiny：使用相邻的 `PaddleALL/DHPaddleLiteSDK` 源码仓库及其新增的 `OCRModelV6Tiny` 资源包。
-SDK 尚未发布该能力，因此 Example 暂时使用 `:path` 依赖。SDK 放在其他位置时，可运行：
-
-```bash
-cd Example
-SMARTSCANNER_PADDLE_SDK_PATH=/path/to/DHPaddleLiteSDK pod install --no-repo-update
-```
-
-v6 使用专属字典、48×320 识别输入和 BGR 预处理，转换与接入说明见 [PP-OCRv6 Paddle Lite 方案](docs/ppocrv6-paddle-lite.md)。
-
-Objective-C projects can use the Objective-C friendly pod entrypoint:
-
-```ruby
-pod 'SmartScannerObjc'
-```
-
-`SmartScannerObjc` 默认集成 `Core + Google`。
-
-### Objective-C 按需集成
-
-只使用相机采集桥接能力，不接入识别引擎：
-
-```ruby
-pod 'SmartScannerObjc/Core'
-```
-
-使用苹果原生识别引擎：
-
-```ruby
-pod 'SmartScannerObjc/Apple'
-```
-
-使用 Google ML Kit 识别引擎：
-
-```ruby
-pod 'SmartScannerObjc/Google'
-```
-
-使用 Paddle 识别引擎（需同时声明 Paddle SDK 源）：
-
-```ruby
-pod 'DHPaddleLiteSDK', :git => 'https://github.com/duanbhu/DHPaddleLiteSDK.git', :branch => 'main'
-pod 'SmartScannerObjc/Paddle'
-```
-
-### Subspec 说明
-
-- `Core`：包含相机采集、扫描框 UI、资源文件、Objective-C 桥接类，不包含文本/码识别引擎。
-- `Apple`：在 `Core` 基础上增加苹果原生识别引擎。
-- `Google`：在 `Core` 基础上增加 Google ML Kit 识别引擎。
-- `Paddle`：在 `Core` 基础上增加 Paddle 识别引擎（依赖 `DHPaddleLiteSDK`）。
-
-如果你要直接使用 `ScanItViewController` 或 `SmartScannerObjcBridge` 的扫描识别能力，请选择 `Apple`、`Google` 或 `Paddle`，不要只集成 `Core`。
-
-Example Objective-C import and usage:
+离开页面调用 `detector.pause()`、`cameraCapturer.stop()`；恢复时调用 `resume()` / `start()`。明确结束会话用 `stop()`，释放模型用 `releaseResources()`。`rescanCurrentTarget()` 明确允许再次返回当前号码。后台恢复保留已实际交付的抑制标记。
 
 ```objc
 #import <SmartScannerObjc/SmartScannerObjc.h>
 
-[SmartScannerObjcBridge presentPhoneFrom:self
-                           detectOptions:[SmartScannerObjcDetectOptions virtualPhone]
-                           needAutoImage:NO
-                              completion:^(SmartScannerDetectResult *result) {
-  NSLog(@"phone: %@", [result phoneOrVirtual]);
-}];
-```
-
-If you want an Objective-C equivalent of `CameraScannable`, use `SmartScannerObjcScanSession`:
-
-```objc
-#import <SmartScannerObjc/SmartScannerObjc.h>
-
-@property (nonatomic, strong) SmartScannerObjcScanSession *scanSession;
-
-self.scanSession =
-    [[SmartScannerObjcScanSession alloc] initWithPreview:self.previewView
-                                           detectOptions:[SmartScannerObjcDetectOptions virtualPhone]];
-self.scanSession.needAutoPhoto = NO;
-[self.scanSession setRegionRectInPreview:self.previewView.bounds];
+self.scanSession = [[SmartScannerObjcScanSession alloc]
+    initWithPreview:self.previewView
+    detectOptions:[SmartScannerObjcDetectOptions virtualPhone]];
+SmartScannerScanConfiguration *config = [SmartScannerScanConfiguration new];
+config.minimumConfirmations = @3;
+config.mode = SmartScannerScanModeContinuous;
+config.supportsLineBreaks = YES;
+[self.scanSession setConfiguration:config];
 [self.scanSession setResultHandler:^(SmartScannerDetectResult *result) {
-  NSLog(@"phone: %@", [result phoneOrVirtual]);
+    // 处理 result.phone / virtualNumber / privacyNumber。
 }];
+[self.scanSession setRegionRectInPreview:self.scanRect];
 [self.scanSession start];
 ```
 
-## Author
+`ImageDetector`、`SmartScannerObjcScanSession` 默认连续；`ImageDetectorUpgrade`、`ScanItViewController` 和旧 ObjC 静态弹出页默认单次。页面的 `scanConfiguration` 可改为 continuous；ObjC 新增带 configuration 的 present 重载，旧 selector 保持。
 
-duanbhu, 310701836@qq.com
+Info.plist 必须包含 `NSCameraUsageDescription`。现有 OpenCV 4.3.0 依赖的模拟器切片为 x86_64，Apple Silicon 模拟器测试使用 Rosetta destination，并排除模拟器 arm64；真机为 arm64。具体命令见 [构建与验收](docs/implementation-validation.md)。
 
-## License
+## Android
 
-SmartScanner is available under the MIT license. See the LICENSE file for more info.
+```bash
+cd android
+JAVA_HOME=/path/to/jdk17 bash ./gradlew :sample-kotlin:assembleDebug :sample-java:assembleDebug publishAllPublicationsToDistributionRepository
+```
+
+`android/build/repository` 是带 POM / Gradle metadata 的本地 Maven 仓库。将该目录配置为 Maven repository，然后使用：
+
+```kotlin
+implementation("com.smartscanner:scanner-sdk:2.0.0")
+```
+
+不能仅复制 scanner-sdk 的聚合 AAR；必须保留传递依赖。正式示例 Release 只打包 arm64-v8a；Debug 支持 arm64-v8a / x86_64。宿主也应设置自己的 ABI 过滤；本次未验收 32 位设备。
+
+```kotlin
+val model = ViewModelProvider(this)[ScannerViewModel::class.java]
+val config = ScanConfiguration().apply {
+    kinds = setOf(ScanKind.phone, ScanKind.virtual)
+    minimumConfirmations = 3
+    supportsLineBreaks = true
+}
+if (!model.session.isConfigured) model.session.configure(config)
+model.session.resultListener = ScanResultListener { result -> consume(result) }
+scannerView.bind(this, model.session) // 先请求并获得 CAMERA 权限
+```
+
+```java
+ScannerViewModel model = new ViewModelProvider(this).get(ScannerViewModel.class);
+ScanConfiguration config = new ScanConfiguration();
+config.setMinimumConfirmations(3);
+config.setSupportsLineBreaks(true);
+model.getSession().configure(config);
+model.getSession().setResultListener(result -> consume(result));
+scannerView.bind(this, model.getSession());
+```
+
+连续回调用宿主中的 `ScannerView`；单次弹出用 `ScanContract` / `ScannerActivity`，ActivityResult 只返回一次。宿主销毁旧 View 时 unbind 并清除捕获 Activity 的 listener；保留的 ViewModel 持有模型和确认状态，不持有旧 View。进程死亡重新开始会话。
+
+可选 ROI 图和自动照片返回临时 FileProvider URI，默认关闭。URI 对应 SDK cache 中的有界临时槽位；需要长期保留时由宿主复制。默认 authority 为 `${applicationId}.smartscanner.files`，自定义时同时修改 provider 声明与 `fileProviderAuthority`。
+
+## 规则与限制
+
+严格大于 0.95 的可靠单行候选（含电话／手机等已知字段标签）可以直出；等于阈值、混合上下文、跨行、数字纠错走不同帧计票，默认 3 次，最低质量 0.5。phone + virtual 组合也允许完整单行普通号高分直出；上下触边不单独阻止完整手机号，普通手机号横向截断、未形成三位分机的残片和隐私歧义继续阻止返回。虚拟号已读到 3～4 位分机时允许触边返回；末位单独换行且可关联时优先拼完整，末位不可见时返回已读三位，不猜测补位。
+
+换行开关默认关闭，三个示例已显式启用。先按物理行与字段恢复主号，再解释分机；隐私区域始终参与排除。当前分机不完整或有歧义时阻止该字段；历史非隐私风险可由连续 N 帧相同、完整且无风险的号码恢复，第 N 帧即可返回。真实同字段隐私风险不能由高分或重复覆盖。漏检、票池超时或手动重扫不自动解禁；确认视觉离框会清理旧字段。每个号码独立保留窗口内票，偶发其他 OCR 结果不清空整个池，明确冲突仍撤销待回调结果。
+
+单个推理在途、CameraX / AVFoundation 丢弃积压帧、模型复用；采样初始 200 ms，热状态提高间隔。自适应窗口基准 2 秒、上限 6 秒，单帧最大年龄独立为 2 秒。能力不足报告 processingLimited，保持采样以检测恢复。
+
+同值的两张面单在没有可观察变化时不能自动区分，提供重新识别操作。分机完全在框外时无法推断；请将完整号码及分机放入框内。隐私面单联合识别要求条码与号码在同一 ROI 内共同出现，可扩大 ROI；不拿框外的其它面单条码与号码拼接。
+
+详细规则见 [重构方案](docs/ocr-realtime-refactor-plan.md)、[Android 方案](docs/android-ocr-realtime-plan.md)、[构建与验收](docs/implementation-validation.md)。换行、隐私排除、字段风险状态和局部复识别的实现规则见 [实时识别调优方案](docs/ocr-realtime-tuning-plan.md)。准确率、P95、长时间真机表现需标注集及持续运行验收，不能由合成测试推定。
+
+项目主体 MIT；移入的 PaddleOCR / Clipper 源码保留其许可证与声明，见 vendor/PaddleOCR 及模型资源内的 ThirdPartyNotices。
+
+本轮实时优化：两端仅使用当前 `ScanConfiguration` 快照决定换行和确认次数，iOS 旧 `DetectorConfig` 属性保留但不再覆盖会话；采集去掉 30 ms 翻转门控，拍照准备期间仍观察视频风险。处理后诊断仅在显式本地调试开关启用时写入，最多 64 条、单个写任务。当前实现及限制见 [双端实现对照](docs/current-implementation-ios-android.md)。
+
+隐私风险检查覆盖当前、待回调及仍有有效票的字段，命中后只撤销对应字段。离框使用核心持有的稳定场景基准，移动和隐私观察不逐帧覆盖；确认离框后基准与旧字段一起清理，静止面单偶发 OCR 漏检不重置。

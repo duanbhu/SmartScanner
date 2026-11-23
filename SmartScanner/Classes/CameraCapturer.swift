@@ -88,24 +88,27 @@ public final class CameraCapturer: NSObject {
     /// 预制的分辨率  AVCaptureSession.Preset.hd1280x720
     private var sessionPresetSize = CGSize(width: 720, height: 1280)
     
-    public var isDetecting = false {
-        didSet {
-            DetectorConfig.logPrint("是否允许识别：\(isDetecting)")
-        }
+    private var storedDetecting = false
+    public var isDetecting: Bool {
+        get { frameStateLock.lock(); defer { frameStateLock.unlock() }; return storedDetecting }
+        set { frameStateLock.lock(); storedDetecting=newValue; frameStateLock.unlock() }
     }
     
     /// 识别区域在获取图片上的位置,  默认为zero， 表示全屏
-    private var regionRectInImage: CGRect = .zero
-    
-    private var isCollect = true
-    
-    private var timer: Timer?
+    private let frameStateLock = NSLock()
+    private var storedRegionRect: CGRect = .zero
+    private var regionRectInImage: CGRect {
+        get { frameStateLock.lock(); defer { frameStateLock.unlock() }; return storedRegionRect }
+        set { frameStateLock.lock(); storedRegionRect = newValue; frameStateLock.unlock() }
+    }
+    public var onRegionChange: (() -> Void)?
     
     /// 会话通知观察者，deinit 时统一释放
     private var notificationObservers: [NSObjectProtocol] = []
     
     /// 记录当前页面是否期望会话处于运行状态（用于中断恢复）
     private var shouldKeepSessionRunning = false
+    private var previousIdleTimer: Bool?
     
     /// 防止多处并发触发 startRunning 导致状态竞争。
     private var isStartingSession = false
@@ -230,6 +233,7 @@ public final class CameraCapturer: NSObject {
     @objc public func start() {
         shouldKeepSessionRunning = true
         // 禁止长时间不操作，锁屏
+        if previousIdleTimer == nil { previousIdleTimer = UIApplication.shared.isIdleTimerDisabled }
         UIApplication.shared.isIdleTimerDisabled = true
         let authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
         
@@ -255,7 +259,7 @@ public final class CameraCapturer: NSObject {
             guard !self.isStartingSession else { return }
             guard !self.captureSession.isRunning else {
                 DispatchQueue.main.async {
-                    self.setupCollectionTimer()
+                    self.startCollection()
                     self.onSuccess?()
                 }
                 return
@@ -264,27 +268,14 @@ public final class CameraCapturer: NSObject {
             self.captureSession.startRunning()
             self.isStartingSession = false
             DispatchQueue.main.async {
-                self.setupCollectionTimer()
+                self.startCollection()
                 self.onSuccess?()
             }
         }
     }
 
-    private func setupCollectionTimer() {
-        // 确保在正确的线程上操作定时器
-        DispatchQueue.main.async {
-            self.stopCollectionTimer() // 先停止之前的定时器
-            self.timer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] timer in
-                guard let self = self else {
-                    // 清理定时器
-                    timer.invalidate()
-                    return
-                }
-                self.isCollect.toggle()
-            }
-            self.isDetecting = true
-        }
-    }
+    // Admission and cadence belong to ImageDetector; capture never alternates frames.
+    private func startCollection() { isDetecting=true }
 
     /// 请求相机权限
     private func requestCameraAuthorization() {
@@ -295,26 +286,23 @@ public final class CameraCapturer: NSObject {
         }
     }
     
-    private func stopCollectionTimer() {
-        timer?.invalidate()
-        timer = nil
-        isDetecting = false
-    }
+    private func stopCollection() { isDetecting=false }
 
     @objc public func stop() {
         shouldKeepSessionRunning = false
         sessionQueue.async { [weak self] in
             self?.captureSession.stopRunning()
         }
-        UIApplication.shared.isIdleTimerDisabled = false
-        stopCollectionTimer()
+        if let old = previousIdleTimer { UIApplication.shared.isIdleTimerDisabled = old; previousIdleTimer = nil }
+        stopCollection()
         // stopRunning() 在拍照中途停止会话时不保证回调在途请求的 didFinishProcessingPhoto，
         // 且 CameraCapturer 可被反复 start/stop 复用，若不清理会残留 isPhotoCaptureInProgress=true，
-        // 导致下次 start 后视频帧被永久暂停、takePhoto 被永久拒绝。
+        // 导致下次 start 后 takePhoto 被永久拒绝。
         failInFlightPhotoCaptures(reason: "会话停止")
     }
     
     /// 打开、关闭手电筒
+    @objc public var isTorchAvailable: Bool { captureDevice?.hasTorch == true }
     public func setTorch(_ isOpen: Bool) {
         guard let captureDevice = captureDevice, captureDevice.hasTorch else {
             return
@@ -447,7 +435,7 @@ public final class CameraCapturer: NSObject {
     deinit {
         notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
         notificationObservers.removeAll()
-        stopCollectionTimer()
+        stopCollection()
     }
 }
 
@@ -462,7 +450,7 @@ private extension CameraCapturer {
         ) { [weak self] _ in
             guard let self = self else { return }
             self.logger?.logType(.capturer, message: "会话中断，暂停采集")
-            self.stopCollectionTimer()
+            self.stopCollection()
             self.failInFlightPhotoCaptures(reason: "会话中断")
         }
         
@@ -500,18 +488,20 @@ private extension CameraCapturer {
             self.startCaptureSession()
         }
         
-        notificationObservers.append(contentsOf: [interrupted, interruptionEnded, runtimeError, becameActive])
+        let resigned = center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.stopCollection()
+            self.sessionQueue.async { [weak self] in self?.captureSession.stopRunning() }
+            self.failInFlightPhotoCaptures(reason: "应用暂停")
+        }
+        notificationObservers.append(contentsOf: [interrupted, interruptionEnded, runtimeError, becameActive, resigned])
     }
 }
 
 extension CameraCapturer: AVCaptureVideoDataOutputSampleBufferDelegate {
     // 采集视频流
     public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        let isPhotoCaptureInProgress = photoCaptureInProgress()
-        guard isDetecting, isCollect, !isPhotoCaptureInProgress else {
-            logger?.logType(.captureOutput, message: "不再采集-- isDetecting:\(isDetecting)&isCollect:\(isCollect)&isPhotoCaptureInProgress:\(isPhotoCaptureInProgress)")
-            return
-        }
+        guard isDetecting else { return }
         videoDataOutputSampleBufferBlock?(sampleBuffer, regionRectInImage)
     }
 }
@@ -666,38 +656,15 @@ extension CameraCapturer {
     ///   - regionRectInPreview: 识别区域的布局坐标- 相对preview
     ///   - type: 类型
     public func setRegionRectInPreview(_ regionRectInPreview: CGRect, for type: RegionRectType = .normal) {
+        let previousRegion = regionRectInImage
+        defer { if regionRectInImage != previousRegion { onRegionChange?() } }
         guard regionRectInPreview != .zero else {
             regionRectInImage = .zero
             return
         }
-        let videoLayerSize = preview.frame.size
-        let videoSize = sessionPresetSize
-        let cropRect = regionRectInPreview
-        
-        let scaleX = videoSize.width / videoLayerSize.width
-        let scaleY = videoSize.height / videoLayerSize.height
-        switch type {
-        case .normal:
-            regionRectInImage = CGRect(
-                x: cropRect.origin.x * scaleX,
-                y: cropRect.origin.y * scaleY,
-                width: cropRect.size.width * scaleX,
-                height: cropRect.size.height * scaleY
-            )
-        case .appleNative:
-            let scaledCropRect = CGRect(
-                x: cropRect.origin.x * scaleX,
-                y: cropRect.origin.y * scaleY,
-                width: cropRect.size.width * scaleX,
-                height: cropRect.size.height * scaleY
-            )
-            regionRectInImage = CGRect(
-                x: 1 - ((scaledCropRect.origin.y + scaledCropRect.size.height) / videoSize.height),
-                y: scaledCropRect.origin.x / videoSize.width,
-                width: scaledCropRect.size.height / videoSize.height,
-                height: scaledCropRect.size.width / videoSize.width
-            )
-        }
+        guard preview.bounds.width > 0, preview.bounds.height > 0 else { return }
+        // aspectFill crops the overflowing axis; both legacy ROI selectors now use ONNX pixels.
+        regionRectInImage = PreviewGeometry.imageRect(region: regionRectInPreview, preview: preview.bounds.size, image: sessionPresetSize)
     }
 }
 #endif

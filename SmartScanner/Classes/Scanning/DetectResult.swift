@@ -10,6 +10,10 @@ import UIKit
 @objc(SmartScannerDetectResult)
 @objcMembers
 public class DetectResult: NSObject {
+    public var eventID: String?
+    public var confidence: Double = 0
+    public var confirmationCount: Int = 0
+    public var confirmationMethod: String?
     /// 单号
     public var barcode: String?
     

@@ -35,6 +35,7 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
     let itType: ItType
     
     /// 返回结果时，是否需要自动获取图片， 默认为 false
+    public var scanConfiguration: ScanConfiguration = { let c = ScanConfiguration(); c.mode = .singleShot; return c }()
     var isNeedAutoImage = false
     
     /// 扫描结果回调
@@ -128,6 +129,7 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
         scanView.addSubview(backButton)
         scanView.addSubview(titleLabel)
         
+        torchButton.isEnabled = cameraCapturer?.isTorchAvailable == true
         scanView.addSubview(torchButton)
         scanView.addSubview(albumButton)
         
@@ -181,13 +183,14 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
     
     func configTextUI(topHeight: CGFloat) {
         titleLabel.text = "扫一扫"
-        scanView.notes(notes: "请将手机号靠近红线", position: .top(offset: topHeight + 26))
+        scanView.notes(notes: "请将完整号码及分机号放入框内", position: .top(offset: topHeight + 26))
             .visibleArea(notesOffset: 15, width: view.bounds.width - 44, height: 82)
             .flashingLine()
             .backgroundMode(.maskClip(isFullScreen: false))
     }
     
     func bindViewModel() {
+        detector.setConfiguration(scanConfiguration)
         configRecognize { [weak self] ret in
             guard let self = self else { return }
             self.handle(ret: ret)
@@ -209,7 +212,7 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
                 finish(with: ret, content: qrcode)
             }
         case .phone:
-            let phone = ret.phoneOrVirtual()
+            let phone = ret.virtualNumber ?? ret.phone ?? ret.privacyNumber ?? ""
             if !phone.isEmpty {
                 finish(with: ret, content: phone)
             }
@@ -283,13 +286,11 @@ extension ScanItViewController {
     }
     
     private func dismiss(with barcode: String, image: UIImage? = nil, result: DetectResult? = nil) {
-        DispatchQueue.main.async {
-            SoundUtils.vibrate()
+        SoundUtils.vibrate()
             self.callback?(barcode, image)
             if let result = result {
                 self.detectResultCallback?(result)
             }
-            self.dismiss(animated: true, completion: nil)
-        }
+            if self.scanConfiguration.mode == .singleShot { self.dismiss(animated: true, completion: nil) }
     }
 }

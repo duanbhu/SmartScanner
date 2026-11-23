@@ -35,6 +35,7 @@ public final class SmartScannerObjcScanSession: NSObject {
     }
 
     public func setDetector(_ detector: ImageDetector) {
+        self.detector.stop()
         self.detector = detector
         bindRecognizer()
     }
@@ -45,6 +46,7 @@ public final class SmartScannerObjcScanSession: NSObject {
     }
 
     public func start() {
+        detector.start()
         cameraCapturer.start()
     }
 
@@ -83,34 +85,24 @@ public final class SmartScannerObjcScanSession: NSObject {
     }
 
     private func bindRecognizer() {
+        cameraCapturer.onRegionChange = { [weak self] in self?.detector.rescanCurrentTarget() }
         cameraCapturer.outputSampleBuffer { [weak self] buffer, regionRect in
             guard let self = self else { return }
             self.detector.recognize(sampleBuffer: buffer, regionRect: regionRect)
         }
 
-        detector.completion { [weak self] detectResult in
-            self?.emit(detectResult)
+        detector.hasResultReceiver = { [weak self] in self?.resultHandler != nil }
+        detector.prepareResult = { [weak self] result, done in
+            guard let self = self else { return }
+            guard self.needAutoPhoto else { done(); return }
+            self.cameraCapturer.takePhoto(completion: { [weak self] image in if self?.detector.isResultPending(result) == true { result.picture = image }; done() }, onFailure: done)
         }
+        detector.completion { [weak self] result in self?.resultHandler?(result) }
     }
-
-    private func emit(_ detectResult: DetectResult) {
-        guard needAutoPhoto else {
-            notify(detectResult)
-            return
-        }
-
-        cameraCapturer.takePhoto(completion: { [weak self] image in
-            detectResult.picture = image
-            self?.notify(detectResult)
-        }, onFailure: { [weak self] in
-            // 拍照失败时识别结果不能被吞掉：无图也要把结果给出去，由业务决定如何兜底
-            self?.notify(detectResult)
-        })
-    }
-
-    private func notify(_ detectResult: DetectResult) {
-        DispatchQueue.main.async { [weak self] in
-            self?.resultHandler?(detectResult)
-        }
-    }
+    public func setConfiguration(_ configuration: ScanConfiguration) { detector.setConfiguration(configuration) }
+    public func setStatusHandler(_ handler: ((String) -> Void)?) { detector.onStatus = handler }
+    public func setDiagnosticHandler(_ handler: (([String: Any]) -> Void)?) { detector.onDiagnostic = handler }
+    public func pause() { detector.pause(); cameraCapturer.stop() }
+    public func resume() { detector.resume(); cameraCapturer.start() }
+    public func rescanCurrentTarget() { detector.rescanCurrentTarget() }
 }

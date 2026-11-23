@@ -1,51 +1,17 @@
-source 'https://github.com/CocoaPods/Specs.git'
-source 'https://github.com/duanbhu/DHSpecs.git'
-
+source 'https://cdn.cocoapods.org/'
+platform :ios, '16.0'
 use_frameworks!
-
-platform :ios, '12.0'
-
-def normalized_ios_deployment_target(value, fallback = '12.0')
-  return fallback if value.nil?
-
-  normalized = value.to_s.strip
-  normalized = normalized.sub(/\AiOS\s+/i, '')
-  return fallback unless /\A\d+(\.\d+)*\z/.match?(normalized)
-
-  Gem::Version.new(normalized) < Gem::Version.new(fallback) ? fallback : normalized
-end
-
 target 'SmartScanner_Example' do
-  pod 'SmartScanner/Google', :path => '../'
-  pod 'SmartScanner/Apple', :path => '../'
-  # Paddle engine example:
-  pod 'PaddleLiteiOS', :git => 'https://github.com/duanbhu/PaddleLiteiOS.git', :tag => '0.0.5'
-  # v6 support is in the local SDK checkout until its next release.
-  pod 'DHPaddleLiteSDK/OCRModelV6Tiny', :path => ENV.fetch('SMARTSCANNER_PADDLE_SDK_PATH', '../../PaddleALL/DHPaddleLiteSDK')
-
-  pod 'SmartScanner/Paddle', :path => '../'
-
-#  pod 'GoogleMLKit/BarcodeScanning'
-#  pod 'GoogleMLKit/TextRecognition'
-
+  pod 'SmartScanner/ONNX', :path => '../'
   target 'SmartScanner_Tests' do
-    inherit! :search_paths
-    
-    pod 'SwiftCheck', '~> 0.12'
+    inherit! :complete
   end
-  
-  pre_install do |installer|
-    Pod::Installer::Xcode::TargetValidator.send(:define_method, :verify_no_static_framework_transitive_dependencies) {}
-  end
-
-  post_install do |installer|
-    installer.pods_project.targets.each do |target|
-      target.build_configurations.each do |config|
-        next unless config.build_settings.key?('IPHONEOS_DEPLOYMENT_TARGET')
-
-        config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] =
-          normalized_ios_deployment_target(config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'])
-      end
+end
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '16.0'
+      config.build_settings['CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER'] = 'NO'
     end
   end
 end

@@ -83,6 +83,17 @@ public final class SmartScannerObjcBridge: NSObject {
                 completion: completion)
     }
     
+    @objc(presentFrom:scanTypeRawValue:detectOptionsRawValue:configuration:needAutoImage:completion:)
+    public static func present(from viewController: UIViewController?, scanTypeRawValue: Int,
+                               detectOptionsRawValue: Int, configuration: ScanConfiguration,
+                               needAutoImage: Bool, completion: @escaping (DetectResult) -> Void) {
+        guard let presenter = viewController else { return }
+        let scanner = ScanItViewController(itType: makeItType(scanTypeRawValue: scanTypeRawValue, detectOptionsRawValue: detectOptionsRawValue), isNeedAutoImage: needAutoImage)
+        scanner.scanConfiguration = configuration.copy() as! ScanConfiguration
+        scanner.detectResultCallback = completion
+        scanner.show(at: presenter)
+    }
+
     private static func makeItType(scanTypeRawValue: Int,
                                    detectOptionsRawValue: Int) -> ScanItViewController.ItType {
         switch scanTypeRawValue {

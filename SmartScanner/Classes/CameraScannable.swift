@@ -10,15 +10,7 @@ import UIKit
 fileprivate var CameraCapturerContext: UInt8 = 0
 
 func makeSmartScannerDefaultDetector(options: DetecteOptions) -> ImageDetector {
-#if SMARTSCANNER_GOOGLE_ENGINE
-    return ImageDetector(options: options, engines: GoogleEngine(options: options))
-#elseif SMARTSCANNER_PADDLE_ENGINE
-//    return ImageDetector(options: options, engines: PaddleEngine(options: options))
-#elseif SMARTSCANNER_APPLE_ENGINE
-    return ImageDetector(options: options, engines: AppleEngine(options: options))
-#else
-    fatalError("SmartScanner requires an engine subspec. Add `SmartScanner/Google`, `SmartScanner/Paddle`, or `SmartScanner/Apple`.")
-#endif
+    return ImageDetector(options: options, engines: ONNXEngine(options: options))
 }
 
 public protocol CameraScannable {
@@ -87,6 +79,7 @@ extension CameraScanViewable {
     
     /// 注入自定义识别器，未注入时保持默认引擎不变
     public func setDetector(_ detector: ImageDetector) {
+        if let old = objc_getAssociatedObject(self, &CameraDetectorContext) as? ImageDetector, old !== detector { old.stop() }
         objc_setAssociatedObject(self, &CameraDetectorContext, detector, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
     
@@ -98,66 +91,33 @@ extension CameraScanViewable {
         cameraCapturer?.outputSampleBuffer({ [weak self] buffer, regionRect in
             self?.detector.recognize(sampleBuffer: buffer, regionRect: regionRect)
         })
-        detector.completion { [weak self] detectResult in
-            if true == self?.isNeedAutoTakePhoto() {
-                self?.cameraCapturer?.takePhoto(completion: { image in
-                    detectResult.picture = image
-                    completion(detectResult)
-                }, onFailure: {
-                    // 拍照失败时识别结果不能被吞掉：无图也要把结果给出去，由业务决定如何兜底
-                    completion(detectResult)
-                })
-            } else {
-                completion(detectResult)
-            }
+        bindResultPreparation(detector: detector)
+        detector.completion(completion)
+    }
+    private func bindResultPreparation(detector: ImageDetector) {
+        cameraCapturer?.onRegionChange = { [weak detector] in detector?.rescanCurrentTarget() }
+        detector.hasResultReceiver = { [weak self] in self != nil }
+        detector.prepareResult = { [weak self, weak detector] result, done in
+            guard let self = self else { return }
+            guard self.isNeedAutoTakePhoto() else { done(); return }
+            self.cameraCapturer?.takePhoto(completion: { image in if detector?.isResultPending(result) == true { result.picture = image }; done() }, onFailure: done)
         }
     }
-    
-    /// 试点版识别配置：仅在显式传入 ImageDetectorUpgrade 时生效，不影响默认识别器。
-    public func configRecognize(detector: ImageDetectorUpgrade,
-                                completion: @escaping ImageDetectorUpgrade.CompletionHandler) {
-        cameraCapturer?.outputSampleBuffer({ [weak self] buffer, regionRect in
-            guard self != nil else { return }
-            detector.recognize(sampleBuffer: buffer, regionRect: regionRect)
-        })
-        detector.completion { [weak self] detectResult in
-            if true == self?.isNeedAutoTakePhoto() {
-                self?.cameraCapturer?.takePhoto(completion: { image in
-                    detectResult.picture = image
-                    completion(detectResult)
-                }, onFailure: {
-                    // 拍照失败时识别结果不能被吞掉：无图也要把结果给出去，由业务决定如何兜底
-                    completion(detectResult)
-                })
-            } else {
-                completion(detectResult)
-            }
-        }
+    public func configRecognize(detector: ImageDetectorUpgrade, completion: @escaping ImageDetectorUpgrade.CompletionHandler) {
+        configRecognize(detector: detector as ImageDetector, completion: completion)
     }
-    
-    public func configRecognize(detector: ImageDetector,
-                                completion: @escaping ImageDetectorUpgrade.CompletionHandler) {
-        cameraCapturer?.outputSampleBuffer({ [weak self] buffer, regionRect in
-            guard self != nil else { return }
-            detector.recognize(sampleBuffer: buffer, regionRect: regionRect)
-        })
-        detector.completion { [weak self] detectResult in
-            if true == self?.isNeedAutoTakePhoto() {
-                self?.cameraCapturer?.takePhoto(completion: { image in
-                    detectResult.picture = image
-                    completion(detectResult)
-                }, onFailure: {
-                    // 拍照失败时识别结果不能被吞掉：无图也要把结果给出去，由业务决定如何兜底
-                    completion(detectResult)
-                })
-            } else {
-                completion(detectResult)
-            }
+    public func configRecognize(detector: ImageDetector, completion: @escaping ImageDetector.CompletionHandler) {
+        setDetector(detector)
+        cameraCapturer?.outputSampleBuffer { [weak self] buffer, region in
+            guard self != nil else { return }; detector.recognize(sampleBuffer: buffer, regionRect: region)
         }
+        bindResultPreparation(detector: detector)
+        detector.completion(completion)
     }
     
     /// 开始扫描
     public func startScanning() {
+        detector.start()
         cameraCapturer?.start()
         scanView.startFlashing()
     }
