@@ -38,6 +38,8 @@ struct RecognitionResult {
     let text: String
     /// Average confidence across all decoded characters (0.0 to 1.0).
     let confidence: Float
+    let characterConfidences: [Double]
+    let characterPositions: [Double]
 }
 
 // MARK: - CTCDecoder
@@ -144,12 +146,14 @@ struct CTCDecoder {
         // Step 4: Collect selected characters and their probabilities
         var charList: [String] = []
         var confList: [Float] = []
+        var positions: [Double] = []
 
         for t in 0..<timesteps {
             if selection[t] {
                 let idx = predIndices[t]
                 if idx < characters.count {
                     charList.append(characters[idx])
+                    positions.append(Double(t)/Double(timesteps))
                 }
                 confList.append(predProbs[t])
             }
@@ -167,7 +171,7 @@ struct CTCDecoder {
             confidence = confList.reduce(0, +) / Float(confList.count)
         }
 
-        return RecognitionResult(text: text, confidence: confidence)
+        return RecognitionResult(text: text, confidence: confidence, characterConfidences:confList.map(Double.init), characterPositions:positions)
     }
 
     /// Decodes a batched output tensor with shape `[N, T, C]`.

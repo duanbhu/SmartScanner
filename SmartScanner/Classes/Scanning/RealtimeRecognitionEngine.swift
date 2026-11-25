@@ -9,6 +9,9 @@ public enum ScannerEngine: Int {
 /// 仅接纳 SDK 内建后端；调用方通过公开的 engine 参数选择，不隐式回退。
 protocol RealtimeRecognitionEngine: AnyObject, DetecteEngineProtocol {
     var lineBreaks: Bool { get set }
+    var phoneLineBreaks: Bool? { get set }
+    var extensionLineBreaks: Bool? { get set }
+    var performanceMetrics: [String: Double] { get }
     var availabilityError: NSError? { get }
     var providesTextConfidence: Bool { get }
     var supportsLocalRefinement: Bool { get }
@@ -17,6 +20,7 @@ protocol RealtimeRecognitionEngine: AnyObject, DetecteEngineProtocol {
 }
 
 extension RealtimeRecognitionEngine {
+    var performanceMetrics: [String: Double] { [:] }
     var availabilityError: NSError? { nil }
     var providesTextConfidence: Bool { true }
     var supportsLocalRefinement: Bool { false }

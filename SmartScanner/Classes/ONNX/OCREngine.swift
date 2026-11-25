@@ -21,6 +21,8 @@ import Foundation
 struct OCRResult {
     /// Four corner points of the bounding polygon [x, y] in original image coordinates.
     /// Order: top-left, top-right, bottom-right, bottom-left.
+    let characterConfidences: [Double]
+    let characterPositions: [Double]
     let polygon: [[Int32]]
     /// The recognized text string from CTC decoding.
     let text: String
@@ -269,6 +271,7 @@ class OCREngine {
                 continue
             }
             ocrResults.append(OCRResult(
+                characterConfidences:recResult.characterConfidences, characterPositions:recResult.characterPositions,
                 polygon: line.polygon,
                 text: recResult.text,
                 confidence: recResult.confidence

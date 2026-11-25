@@ -48,6 +48,33 @@ public class ImageDetector: NSObject {
     private let admission = NSLock()
     private var admitted = false
     private var latestCaptured = -Double.infinity
+    private var sourceFrames = 0
+    private var busyDrops = 0
+    private var gateDrops = 0
+    private var intervalDrops = 0
+    private var lastArrivalMs = 0.0
+    private var sourceSize = CGSize.zero
+    private var diagnosticROI = CGSize.zero
+    private var busySinceMs = 0.0
+    private var localRetryMs = 0.0
+    private var roiChanges = 0
+    /// 在主线程读取。与旧 trace 不同，此摘要不包含任何识别文本或候选键。
+    public var diagnosticSnapshot: [String: Any] {
+        let now = ProcessInfo.processInfo.systemUptime * 1000
+        admission.lock()
+        var result: [String: Any] = ["sourceFrames": sourceFrames, "busyDrops": busyDrops,
+            "lastFrameAgoMs": lastArrivalMs == 0 ? -1 : now - lastArrivalMs,
+            "sourceWidth": sourceSize.width, "sourceHeight": sourceSize.height,
+            "roiWidth": diagnosticROI.width, "roiHeight": diagnosticROI.height]
+        admission.unlock()
+        result.merge(["active": active, "busy": busy, "busyMs": busy ? now - busySinceMs : 0,
+            "gateDrops": gateDrops, "intervalDrops": intervalDrops, "roiChanges": roiChanges,
+            "intervalMs": interval, "minimumConfirmations": activeConfiguration.minimumConfirmations?.intValue ?? 3,
+            "highConfidence": activeConfiguration.highConfidenceThreshold, "lineBreaks": activeConfiguration.supportsLineBreaks,
+            "status": previousStatus, "errorCode": lastError?.code ?? 0]) { _, new in new }
+        if let core = core { result.merge(core.performanceMetrics) { _, new in new } }
+        return result
+    }
     private let retryBudget = LocalRetryBudget()
     private var cleanupTimer: Timer?
     private var observers: [NSObjectProtocol] = []
@@ -136,6 +163,7 @@ public class ImageDetector: NSObject {
             let settings = try engine.settings(configuration:activeConfiguration, options:detecteOptions)
             if let core = core { try core.reset(settings: settings) } else { core = try ScanCore(settings: settings) }
             engine.lineBreaks = settings.lineBreaks
+            engine.phoneLineBreaks=settings.phoneLineBreaks; engine.extensionLineBreaks=settings.extensionLineBreaks
         } catch { lastError = error as NSError; active = false; status("invalidConfiguration") }
     }
     @objc public func setConfiguration(_ configuration: ScanConfiguration) {
@@ -147,11 +175,14 @@ public class ImageDetector: NSObject {
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds*1000
         let captured = pts.isFinite && pts > 0 ? pts : ProcessInfo.processInfo.systemUptime*1000
         admission.lock(); latestCaptured=max(latestCaptured,captured)
-        guard !admitted else { admission.unlock(); return }; admitted = true; admission.unlock()
+        sourceFrames += 1; lastArrivalMs = ProcessInfo.processInfo.systemUptime * 1000
+        if let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) { sourceSize = CGSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel)) }
+        diagnosticROI = regionRect.size
+        guard !admitted else { busyDrops += 1; admission.unlock(); return }; admitted = true; admission.unlock()
         main { [self] in
-            guard active, lastError == nil, let core = core, !core.completed, !busy,
-                  captured-lastDispatch >= interval else { releaseAdmission(); return }
-            busy = true; lastDispatch = captured
+            guard active, lastError == nil, let core = core, !core.completed, !busy else { gateDrops += 1; releaseAdmission(); return }
+            guard captured-lastDispatch >= interval else { intervalDrops += 1; releaseAdmission(); return }
+            busy = true; busySinceMs = ProcessInfo.processInfo.systemUptime * 1000; localRetryMs = 0; lastDispatch = captured
             let ticket = core.ticket(capturedMs: captured); let options = detecteOptions
             Task.detached { [self] in
                 do {
@@ -189,6 +220,7 @@ public class ImageDetector: NSObject {
                 let refined=try? await engine.refine(image,observation:output.0,region:request.box)
                 let ended=ProcessInfo.processInfo.systemUptime*1000
                 await MainActor.run {
+                    self.localRetryMs = ended-start
                     self.retryBudget.recordLocal(ended-start)
                     let valid=self.active && self.core?.accepts(ticket)==true && self.core?.acceptsRetry(request)==true && ended<=deadline
                     self.complete((valid ? (refined ?? output.0) : output.0,output.1,output.2+(ended-start),output.3),ticket:ticket)
@@ -207,11 +239,21 @@ public class ImageDetector: NSObject {
         let event = core.consume(observation, ticket: ticket, nowMs: now, actualIntervalMs: interval, scene:output.3)
         trace(observation,image:output.1,ticket:ticket,event:event,now:now)
         status(core.processingLimited ?? "scanning")
-        onDiagnostic?(["frameID": ticket.frame, "latencyMs": now-ticket.capturedMs, "inferenceMs": output.2, "windowMs": core.effectiveWindowMs, "candidateCount": core.candidateCount])
+        if onDiagnostic != nil {
+            var metrics = diagnosticSnapshot
+            metrics.merge(engine.performanceMetrics) { _, new in new }
+            metrics.merge(observation.layoutMetrics) { _, new in new }
+            metrics.merge(["phase": "frame", "frameID": ticket.frame, "latencyMs": now-ticket.capturedMs,
+                "inferenceMs": output.2, "windowMs": core.effectiveWindowMs, "candidateCount": core.candidateCount,
+                "lineCount": observation.sourceLines.count, "confidenceMax": observation.candidates.map(\.confidence).max() ?? 0,
+                "localRetryMs": localRetryMs]) { _, new in new }
+            onDiagnostic?(metrics)
+        }
         guard active, core.accepts(ticket), let event = event else { return }
         let result = ONNXEngine.result(event.candidates)
         result.eventID = event.id.uuidString
         if activeConfiguration.includeROISnapshot { result.cropImage = output.1 }
+        let preparedAt = ProcessInfo.processInfo.systemUptime * 1000
         let deliver: () -> Void = { [weak self] in
             self?.main { [weak self] in
                 guard let self = self, self.active, self.callback != nil, self.hasResultReceiver?() != false,
@@ -219,7 +261,11 @@ public class ImageDetector: NSObject {
                 result.eventID = event.id.uuidString; result.confidence = event.candidates.map(\.confidence).min() ?? 0
                 result.confidenceAvailable = self.engine.providesTextConfidence || event.candidates.allSatisfy { $0.kind == .barcode || $0.kind == .qrcode }
                 result.confirmationCount = event.hits; result.confirmationMethod = event.method
+                let callbackStart = ProcessInfo.processInfo.systemUptime * 1000
                 self.callback?(result)
+                self.onDiagnostic?(["phase": "delivery", "frameID": ticket.frame,
+                    "prepareMs": callbackStart - preparedAt, "resultAgeMs": callbackStart - ticket.capturedMs,
+                    "callbackMs": ProcessInfo.processInfo.systemUptime * 1000 - callbackStart])
             }
         }
         if let prepare = prepareResult {
@@ -245,7 +291,7 @@ public class ImageDetector: NSObject {
     @objc public func retry() { main { guard self.lastError?.domain != "SmartScanner.UnsupportedEngine" else { return }; self.rebuild(); guard self.lastError == nil else { return }; self.failures = 0; self.start() } }
     @objc public func resume() { start() }
     @objc public func stop() { main { self.stopped = true; self.suspend(); self.status("stopped") } }
-    @objc public func rescanCurrentTarget() { main { self.core?.invalidate(resetDelivered: true) } }
+    @objc public func rescanCurrentTarget() { main { self.roiChanges += 1; self.core?.invalidate(resetDelivered: true) } }
     public func reset(detecteOptions: DetecteOptions) { main {
         self.detecteOptions = detecteOptions; self.rebuild(); self.engine.reset(detecteOptions: detecteOptions)
     } }

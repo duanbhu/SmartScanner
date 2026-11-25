@@ -3,6 +3,8 @@ import CoreGraphics
 
 public enum FieldRisk: String, Hashable { case incompleteExtension, ambiguous, privacy, clipped }
 public struct ScanField {
+    var partitionSource:Int?
+    var partitionIndex:Int?
     public let anchor: CGRect
     public let box: CGRect
     public let candidates: [ScanCandidate]
@@ -45,6 +47,11 @@ final class FieldTracker {
     private(set) var invalidated = Set<UUID>()
     private(set) var voteInvalidated = Set<UUID>()
     var count: Int { records.count }
+    var performanceMetrics: [String: Any] {
+        ["riskCount": records.values.reduce(0) { $0 + $1.risks.count },
+         "recoveringCount": records.values.filter { $0.recovering }.count,
+         "cleanMax": records.values.map { $0.cleanCount }.max() ?? 0]
+    }
     var diagnosticRecords: [[String:Any]] {
         records.values.map { ["id":$0.id.uuidString,"hint":$0.hint,"risks":$0.risks.map(\.rawValue).sorted(),"revision":$0.revision,"recovering":$0.recovering,"needsVirtual":$0.needsVirtual,"anchor":[$0.anchor.minX,$0.anchor.minY,$0.anchor.width,$0.anchor.height],"signature":$0.signature,"cleanConfirmations":$0.cleanCount] }
     }
@@ -74,18 +81,29 @@ final class FieldTracker {
         var pairs: [(ScanField, UUID)] = []
         var used = Set<UUID>()
         var disabledPrivacy:[ScanField]=[]
-        for f in o.fields {
+        var visibleFields=o.fields
+        if visibleFields.count>32 {
+            let previous=selected.flatMap { records[$0] }
+            visibleFields=visibleFields.enumerated().sorted { a,b in
+                let ac=previous.map{matches($0,a.element)} ?? false,bc=previous.map{matches($0,b.element)} ?? false
+                if ac != bc { return ac }
+                let ad=hypot(a.element.box.midX-o.imageBounds.midX,a.element.box.midY-o.imageBounds.midY)
+                let bd=hypot(b.element.box.midX-o.imageBounds.midX,b.element.box.midY-o.imageBounds.midY)
+                if ad != bd { return ad<bd };return a.offset<b.offset
+            }.map { $0.element }
+        }
+        for f in visibleFields {
             if f.privacyOnly && !kinds.contains(.privacy) { disabledPrivacy.append(f);continue }
             let existing = records.values.filter { !used.contains($0.id) && matches($0,f) }.min { abs($0.anchor.midY-f.anchor.midY) < abs($1.anchor.midY-f.anchor.midY) }
             let id: UUID
             if let record = existing { id = record.id }
             else {
                 if records.count >= 32 {
-                    let pinned = protected.union(selected.map { [$0] } ?? [])
+                    let pinned = protected.union(used).union(selected.map { [$0] } ?? [])
                     guard let oldest = records.values.filter({ !pinned.contains($0.id) }).min(by: { $0.seen < $1.seen }) else { continue }
                     records.removeValue(forKey: oldest.id)
                 }
-                let adjacentRisk=records.values.contains { !$0.risks.isEmpty && possibleOCRError($0.hint,f.baseHint) && !$0.anchor.isEmpty && !f.anchor.isEmpty && abs($0.anchor.midY-f.anchor.midY)<=max($0.anchor.height,f.anchor.height)*0.8 && abs($0.anchor.minX-f.anchor.minX)<=max($0.anchor.width,f.anchor.width)*0.6 }
+                let adjacentRisk=records.values.contains { !$0.risks.isEmpty && min($0.hint.count,f.baseHint.count)<11 && possibleOCRError($0.hint,f.baseHint) && !$0.anchor.isEmpty && !f.anchor.isEmpty && abs($0.anchor.midY-f.anchor.midY)<=max($0.anchor.height,f.anchor.height)*0.8 && abs($0.anchor.minX-f.anchor.minX)<=max($0.anchor.width,f.anchor.width)*0.6 }
                 id = UUID(); records[id] = Record(id:id,anchor:f.anchor,hint:f.baseHint,recovering:adjacentRisk,seen:now,retryBox:f.box)
             }
             used.insert(id)
@@ -113,6 +131,8 @@ final class FieldTracker {
             // Retained votes still need risk checks; they are not pinned against eviction.
             for id in Array(records.keys) where id == selected || protected.contains(id) || voting.contains(id) {
                 guard var r=records[id] else { continue }
+                if let visible=pairs.first(where:{$0.1==id})?.0,let source=f.partitionSource,
+                   visible.partitionSource==source,visible.partitionIndex != f.partitionIndex { continue }
                 // Spatial overlap after the paper moves does not establish identity.
                 if !f.baseHint.isEmpty && !r.hint.isEmpty && !r.hint.hasPrefix(f.baseHint) && !f.baseHint.hasPrefix(r.hint) { continue }
                 let rawTail=o.sourceLines.first(where: { !$0.box.isEmpty && abs($0.box.midY-f.anchor.midY)<=min($0.box.height,f.anchor.height)*0.35 })?.text.trimmingCharacters(in:.whitespacesAndNewlines).suffix(4)
@@ -132,6 +152,17 @@ final class FieldTracker {
             }
         }
         guard !pairs.isEmpty else { return nil }
+        // Choose between complete independent fields after parsing, not before it.
+        // A risk in the same numeric row still owns its existing cancellation history.
+        let complete=pairs.filter { $0.0.risks.isEmpty && $0.0.candidates.contains { kinds.contains($0.kind) } }
+        if !complete.isEmpty {
+            let relevant=complete.filter { candidate in !pairs.contains { other in
+                !other.0.risks.isEmpty && other.1 != candidate.1 && !other.0.baseHint.isEmpty &&
+                (candidate.0.baseHint.hasPrefix(other.0.baseHint) || other.0.baseHint.hasPrefix(candidate.0.baseHint)) &&
+                abs(candidate.0.anchor.midY-other.0.anchor.midY)<=min(candidate.0.anchor.height,other.0.anchor.height)*0.35
+            } }
+            if !relevant.isEmpty { pairs=relevant }
+        }
         var chosen: (ScanField, UUID)?
         if pairs.count == 1 { chosen = pairs[0] }
         else if !o.imageBounds.isEmpty {
@@ -139,8 +170,8 @@ final class FieldTracker {
             func distance(_ p:(ScanField,UUID)) -> CGFloat { hypot(p.0.anchor.midX-center.x,p.0.box.midY-center.y) }
             let ranked = pairs.sorted { distance($0) < distance($1) }
             let h = max(ranked[0].0.anchor.height, ranked[1].0.anchor.height)
-            if distance(ranked[1])-distance(ranked[0]) > h*0.35 { chosen = ranked[0] }
-            if let current = pairs.first(where: { $0.1 == selected }), let best = chosen, distance(current)-distance(best) < h { chosen = current }
+            if distance(ranked[1])-distance(ranked[0]) >= h && !ranked[0].0.box.intersects(ranked[1].0.box) { chosen = ranked[0] }
+            if let current = pairs.first(where: { $0.1 == selected }), current.0.risks.isEmpty { chosen = current }
         }
         guard let value = chosen else {
             if let old=selected { invalidated.insert(old) };selected=nil;return nil
@@ -153,7 +184,7 @@ final class FieldTracker {
     func confirmClean(_ id:UUID, field:ScanField, frame:UInt64, now:Double, required:Int, window:Double) {
         guard var r=records[id],selected==id,!r.risks.isEmpty,!r.risks.contains(.privacy),field.risks.isEmpty,!field.candidates.isEmpty else { return }
         let signature=field.candidates.map(\.key).sorted().joined(separator:"|")
-        if r.cleanSignature != signature || r.cleanFrame &+ 1 != frame || now-r.cleanTime>window { r.cleanCount=0 }
+        if r.cleanSignature != signature || r.cleanFrame >= frame || now-r.cleanTime>window { r.cleanCount=0 }
         r.cleanSignature=signature;r.cleanFrame=frame;r.cleanTime=now;r.cleanCount+=1;r.recovering=true
         if r.cleanCount>=required { r.risks.removeAll();r.needsVirtual=false }
         records[id]=r

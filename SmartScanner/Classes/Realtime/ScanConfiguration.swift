@@ -19,9 +19,12 @@ import Foundation
     public var candidateCapacity = 32
     public var eventCapacity = 16
     public var supportsLineBreaks = false
+    public var phoneLineBreaks: NSNumber?
+    public var extensionLineBreaks: NSNumber?
     public var includeROISnapshot = false
     public func copy(with zone: NSZone? = nil) -> Any {
         let c = ScanConfiguration()
+        c.phoneLineBreaks=phoneLineBreaks; c.extensionLineBreaks=extensionLineBreaks
         c.mode = mode; c.highConfidenceThreshold = highConfidenceThreshold; c.minimumCandidateConfidence = minimumCandidateConfidence
         c.minimumConfirmations = minimumConfirmations; c.phoneConfirmations = phoneConfirmations; c.privacyConfirmations = privacyConfirmations; c.virtualConfirmations = virtualConfirmations
         c.recognitionIntervalMs = recognitionIntervalMs; c.candidateWindowMs = candidateWindowMs; c.maxCandidateWindowMs = maxCandidateWindowMs; c.maxFrameAgeMs = maxFrameAgeMs
@@ -38,6 +41,7 @@ import Foundation
         s.confirmations[.virtual] = virtualConfirmations?.intValue ?? minimumConfirmations?.intValue ?? 3
         s.intervalMs = recognitionIntervalMs; s.windowMs = candidateWindowMs; s.maxWindowMs = maxCandidateWindowMs; s.maxFrameAgeMs = maxFrameAgeMs
         s.lostMs = targetLostResetMs; s.capacity = candidateCapacity; s.eventCapacity = eventCapacity
+        s.phoneLineBreaks=phoneLineBreaks?.boolValue; s.extensionLineBreaks=extensionLineBreaks?.boolValue
         s.lineBreaks = supportsLineBreaks; s.secretSheet = options == .secretSheet
         return s
     }

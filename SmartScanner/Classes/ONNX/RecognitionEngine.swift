@@ -22,6 +22,8 @@ import Foundation
 /// Contains the decoded text, confidence score, and per-stage timing metrics.
 struct RecognitionEngineResult {
     /// The decoded text string from CTC decoding.
+    let characterConfidences: [Double]
+    let characterPositions: [Double]
     let text: String
     /// Average confidence across all decoded characters (0.0 to 1.0).
     let confidence: Float
@@ -152,6 +154,7 @@ class RecognitionEngine {
 
         return decoded.map { d in
             RecognitionEngineResult(
+                characterConfidences:d.characterConfidences, characterPositions:d.characterPositions,
                 text: d.text,
                 confidence: d.confidence,
                 preprocessTime: preprocessPer,

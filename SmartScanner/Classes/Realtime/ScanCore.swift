@@ -20,6 +20,8 @@ public struct ScanSettings {
     public var capacity = 32
     public var eventCapacity = 16
     public var lineBreaks = false
+    public var phoneLineBreaks: Bool?
+    public var extensionLineBreaks: Bool?
     public var secretSheet = false
     public init() {}
     public func hits(_ kind: ScanKind) -> Int { confirmations[kind] ?? minimumConfirmations }
@@ -39,11 +41,17 @@ public struct ScanSettings {
 }
 
 public struct ScanLine {
+    // Same-frame provenance for independently extracted spans of one OCR box.
+    var partitionSource:Int?
+    var partitionIndex:Int?
     public let text: String
     public let confidence: Double
     public let box: CGRect
-    public init(_ text: String, confidence: Double, box: CGRect = .zero) {
+    public let characterConfidences: [Double]
+    public let characterPositions: [Double]
+    public init(_ text: String, confidence: Double, box: CGRect = .zero, characterConfidences: [Double] = [], characterPositions: [Double] = []) {
         self.text = text; self.confidence = confidence; self.box = box
+        self.characterConfidences=characterConfidences; self.characterPositions=characterPositions
     }
 }
 public struct ScanCandidate {
@@ -66,14 +74,17 @@ public struct ScanObservation {
     public let sourceLines: [ScanLine]
     public let imageBounds: CGRect
     public let clippedBoxes: [CGRect]
+    public var layoutMetrics: [String: Double] = [:]
     public init(candidates: [ScanCandidate], extensionBases: Set<String> = [], sceneChanged: Bool = false,
                 fields: [ScanField] = [], sourceLines: [ScanLine] = [], imageBounds: CGRect = .zero, clippedBoxes: [CGRect] = []) {
         self.candidates = candidates; self.extensionBases = extensionBases; self.sceneChanged = sceneChanged
         self.fields = fields; self.sourceLines = sourceLines; self.imageBounds = imageBounds; self.clippedBoxes = clippedBoxes
     }
     public func withSceneChanged(_ changed: Bool) -> ScanObservation {
-        ScanObservation(candidates: candidates, extensionBases: extensionBases, sceneChanged: changed, fields: fields,
+        var result=ScanObservation(candidates: candidates, extensionBases: extensionBases, sceneChanged: changed, fields: fields,
                         sourceLines: sourceLines, imageBounds: imageBounds, clippedBoxes: clippedBoxes)
+        result.layoutMetrics=layoutMetrics
+        return result
     }
 }
 public struct ScanTicket: Equatable {
@@ -123,6 +134,29 @@ public final class ScanCore {
     private let fieldTracker = FieldTracker()
     private var activeField: (ScanField, UUID, UInt64)?
     public var trackedFieldCount: Int { fieldTracker.count }
+    /// 可持久化性能摘要：不包含候选值、号码键、字段签名或图像。
+    private var confirmationMs=0.0
+    private var lastLayoutReason=0
+    private var lastInputKinds=Set<ScanKind>()
+    var performanceMetrics: [String: Any] {
+        var metrics: [String: Any] = ["decision": decision, "voteMax": pool.values.map { $0.votes.count }.max() ?? 0,
+            "voteSpanMs": pool.values.map { entry in (entry.votes.last?.time ?? 0) - (entry.votes.first?.time ?? 0) }.max() ?? 0,
+            "pendingCount": pending.count, "trackedFieldCount": fieldTracker.count, "generation": generation]
+        metrics.merge(fieldTracker.performanceMetrics) { _, new in new }
+        metrics["confirmationMs"]=confirmationMs
+        let reason:Int
+        switch decision {
+        case "multipleTargets": reason=8
+        case "waitingForConfirmations": reason=10
+        case "fieldIncomplete", "recovering":
+            reason=lastInputKinds == [.privacy] && !settings.kinds.contains(.privacy) ? 2 : (lastLayoutReason>0 ? lastLayoutReason : 6)
+        case "noCandidate":
+            reason = !lastInputKinds.isEmpty && lastInputKinds.isDisjoint(with:settings.kinds) ? (lastInputKinds == [.privacy] ? 2 : 9) : (lastLayoutReason>0 ? lastLayoutReason : 1)
+        default: reason=0
+        }
+        metrics["decisionReasonCode"]=reason
+        return metrics
+    }
     var diagnosticState: [String:Any] {
         ["status":processingLimited ?? "scanning", "decision":decision, "deliveredKey":deliveredKey ?? "", "observedKey":observedKey ?? "", "activeField":activeField?.1.uuidString ?? "", "votes":pool.mapValues { $0.votes.count }, "pending":pending.count, "fields":fieldTracker.diagnosticRecords]
     }
@@ -193,6 +227,10 @@ public final class ScanCore {
     }
     private func consumeFrame(_ input: ScanObservation, ticket: ScanTicket, nowMs: Double, actualIntervalMs: Double?, scene: SceneFingerprint?) -> ScanEvent? {
         guard accepts(ticket), ticket.frame > lastFrame else { return nil }
+        let confirmationStarted=ProcessInfo.processInfo.systemUptime
+        defer { confirmationMs=(ProcessInfo.processInfo.systemUptime-confirmationStarted)*1000 }
+        lastInputKinds=Set(input.candidates.map(\.kind))
+        lastLayoutReason=Int(input.layoutMetrics["layoutReasonCode"] ?? 0)
         lastFrame = ticket.frame
         decision="scanning"
         let latency = nowMs-ticket.capturedMs

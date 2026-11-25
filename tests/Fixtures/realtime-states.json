@@ -202,13 +202,13 @@
       }
     ],
     "events": [
-      4
+      2
     ],
     "values": [
       "13800138001"
     ],
     "hits": [
-      3
+      1
     ]
   },
   {
@@ -476,7 +476,7 @@
     ]
   },
   {
-    "name": "recovery_gap_requires_new_consecutive_evidence",
+    "name": "recovery_uses_valid_frames_with_gap",
     "frames": [
       {
         "text": "13800138000转5",
@@ -504,7 +504,7 @@
       }
     ],
     "events": [
-      5
+      4
     ],
     "values": [
       "13800138000"

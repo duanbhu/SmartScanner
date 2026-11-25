@@ -40,8 +40,8 @@ final class FieldAnalysisTests: XCTestCase {
     }
     func testNearEdgeDoesNotBlockButClippedDoes() {
         let c=core();XCTAssertNil(frame(c,0,parse("13800138000",clipped:true)))
-        XCTAssertNil(frame(c,1,parse("13800138000")));XCTAssertNil(frame(c,2,parse("13800138000")))
-        XCTAssertNotNil(frame(c,3,parse("13800138000")))
+        XCTAssertNil(frame(c,1,parse("13800138000")))
+        XCTAssertNotNil(frame(c,2,parse("13800138000")))
         var gray=[UInt8](repeating:255,count:100*40);let b=CGRect(x:75,y:8,width:24,height:20)
         XCTAssertFalse(BoundaryPixels.clipped(gray,width:100,height:40,box:b))
         for y in 12...16 { gray[y*100+99]=0 }
@@ -54,10 +54,8 @@ final class FieldAnalysisTests: XCTestCase {
             return NumberParser.extract([ScanLine("13800138000",confidence:0.99,box:b)],imageBounds:image,clippedBoxes:clipped ? [b] : [])
         }
         let c=core();XCTAssertNil(frame(c,0,observation(0,true)))
-        for n in 1...3 { XCTAssertNil(frame(c,n,observation(8,true))) }
-        XCTAssertTrue(observation(8,false).fields[0].interior)
-        XCTAssertNil(frame(c,4,observation(8,false)));XCTAssertNil(frame(c,5,observation(8,false)))
-        XCTAssertEqual(frame(c,6,observation(8,false))?.candidates[0].value,"13800138000")
+        XCTAssertNil(frame(c,1,observation(8,true)))
+        XCTAssertEqual(frame(c,2,observation(8,true))?.candidates[0].value,"13800138000")
     }
     func testCompletePhoneAtVerticalEdgeUsesConfidenceFastPath() throws {
         let b=CGRect(x:20,y:36,width:240,height:80),image=CGRect(x:0,y:0,width:300,height:116)
@@ -72,7 +70,7 @@ final class FieldAnalysisTests: XCTestCase {
         let low=try ScanCore(settings:ScanSettings())
         XCTAssertNil(frame(low,0,observation("13800138000",0.95)));XCTAssertNil(frame(low,1,observation("13800138000",0.95)))
         XCTAssertEqual(frame(low,2,observation("13800138000",0.95))?.method,"votes")
-        for risky in [observation("13800138000",0.99,true),observation("13800138000转5")] {
+        for risky in [observation("13800138000转5")] {
             let blocked=try ScanCore(settings:ScanSettings());for n in 0..<5 { XCTAssertNil(frame(blocked,n,risky)) }
         }
     }

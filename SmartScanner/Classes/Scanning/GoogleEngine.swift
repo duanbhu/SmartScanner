@@ -12,6 +12,8 @@ import MLKitBarcodeScanning
 @objc(SmartScannerGoogleEngine)
 public class GoogleEngine: NSObject, DetecteEngineProtocol, RealtimeRecognitionEngine {
     var lineBreaks = false
+    var phoneLineBreaks: Bool?
+    var extensionLineBreaks: Bool?
     var providesTextConfidence: Bool { false }
     private var options: DetecteOptions
 
@@ -63,6 +65,7 @@ public class GoogleEngine: NSObject, DetecteEngineProtocol, RealtimeRecognitionE
     func scan(_ sample: CMSampleBuffer, region: CGRect, options: DetecteOptions) async throws -> (ScanObservation, UIImage?, Double, SceneFingerprint) {
         #if canImport(MLKitTextRecognitionChinese) && canImport(MLKitBarcodeScanning)
         let lineBreaks = self.lineBreaks
+        let phoneLineBreaks=self.phoneLineBreaks, extensionLineBreaks=self.extensionLineBreaks
         // 协调器已在后台 Task 执行；同步进入全局队列，保持帧和 ML Kit 实例的串行所有权。
         return try Self.recognitionQueue.sync {
             try autoreleasepool {
@@ -81,15 +84,17 @@ public class GoogleEngine: NSObject, DetecteEngineProtocol, RealtimeRecognitionE
                     if textRecognizer == nil { textRecognizer = TextRecognizer.textRecognizer(options:ChineseTextRecognizerOptions()) }
                     let text = try textRecognizer!.results(in:VisionImage(image:image))
                     let lines = text.blocks.flatMap(\.lines).map { ScanLine($0.text,confidence:0,box:$0.frame) }
-                    observation = ScanImageAnalysis.analyze(lines,image:cg,lineBreaks:lineBreaks)
+                    observation = ScanImageAnalysis.analyze(lines,image:cg,lineBreaks:lineBreaks,phoneLineBreaks:phoneLineBreaks,extensionLineBreaks:extensionLineBreaks)
                 }
                 let codeImage: UIImage
                 if options != .secretSheet, options.contains(.barcode) || options.contains(.qrcode),
                    let fullCG = context.createCGImage(full,from:full.extent) { codeImage = UIImage(cgImage:fullCG) }
                 else { codeImage = image }
                 let found = try codes(codeImage,options:options)
+                let layoutMetrics=observation.layoutMetrics
                 observation = ScanObservation(candidates:observation.candidates+found,extensionBases:observation.extensionBases,
                     fields:observation.fields,sourceLines:observation.sourceLines,imageBounds:observation.imageBounds,clippedBoxes:observation.clippedBoxes)
+                observation.layoutMetrics=layoutMetrics
                 return (observation,image,ProcessInfo.processInfo.systemUptime*1000-started,ScanImageAnalysis.fingerprint(cg))
             }
         }
