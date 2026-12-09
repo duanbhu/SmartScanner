@@ -93,7 +93,7 @@ JAVA_HOME=/path/to/jdk17 bash ./gradlew :sample-kotlin:assembleDebug :sample-jav
 ```kotlin
 implementation("com.smartscanner:scanner-sdk:2.0.0")
 // 条码／二维码实现按需接入；仅识别号码时都可以不加。
-implementation("com.smartscanner:scanner-barcode:2.0.0") // ZXing
+implementation("com.smartscanner:scanner-barcode:2.0.0") // zxing-cpp
 // implementation("com.smartscanner:scanner-barcode-mlkit:2.0.0") // ML Kit 条码
 // implementation("com.smartscanner:scanner-google:2.0.0") // ML Kit 中文 OCR
 ```
@@ -128,7 +128,13 @@ scannerView.bind(this, model.getSession());
 
 选择未集成的后端时，`lastError` 为 `EngineUnavailableException`，扫描暂停且不自动回退；仅检查当前配置实际使用的后端，纯条码不要求 OCR 模块。换引擎需重新 `configure`，会取消旧帧、清除候选票和待交付结果，并在后台释放旧实现。Google OCR 使用 bundled 中文模型 16.0.1；ML Kit 条码使用 bundled 模型 17.3.0，首用不等待模型下载。Android Google 提供真实行置信度，继续采用高分直出／低分多帧确认；iOS Google 无行置信度，统一多帧确认。两端 Google 都不做 ONNX 局部复识别。
 
-构建示例时默认打包 ZXing、不打包 ML Kit。添加 `-PsmartscannerGoogle=true` 打包可选 OCR，`-PsmartscannerMLKitBarcode=true` 改为打包 ML Kit 条码模块；可同时启用。打包和运行时选择独立，使用该条码构建时需设置 `barcodeEngine=MLKIT`。示例启动 Intent 的 `recognitionEngine`、`barcodeEngine` 可设置枚举名称，业务接入使用上述 API。
+Android 条码／二维码默认一次成功解码即返回，不再等待 OCR 的 `minimumConfirmations` 次数；同一目标仍抑制重复回调。需要多帧时可用 `confirmations[ScanKind.barcode]` / `confirmations[ScanKind.qrcode]` 覆盖。手机号、虚拟号、隐私号仍采用原有置信度与计票规则，`secretSheet` 仍需号码与条码共同满足条件。
+
+Kotlin Demo 固定使用 zxing-cpp，全屏识别条码／二维码；条码模式相机优先请求约 1080p，保留设备支持的回退尺寸，支持点击预览对焦。Java 示例保留可选后端：`-PsmartscannerGoogle=true` 打包 OCR、`-PsmartscannerMLKitBarcode=true` 打包 ML Kit 条码，启动 Intent 的 `recognitionEngine`、`barcodeEngine` 选择实现。业务接入使用上述 API，后端仍由调用方选择。
+
+Android `scanner-barcode` 使用官方 `io.github.zxing-cpp:android:3.1.1`，调用方继续选择 `BarcodeEngine.ZXING`。解码器接收原始分辨率灰度或 Bitmap，使用原生旋转、反色和降采样搜索；一维码需在同一帧内至少两条扫描线支持同一结果，清晰码可一帧回调。保留既有支持码制和单码输出；未获得有效解码时继续处理新帧。原 Java ZXing 仅用于测试生成条码。数值诊断通过 `performanceListener` 返回，Kotlin Demo 每秒记录 `SmartScannerBarcode`，相机实际输入尺寸记录在 `SmartScannerCamera`。配置与验收方法见 [Android 条码调优](docs/android-barcode-tuning.md)。
+
+纯条码／二维码 + ZXing 且未请求 ROI 快照时，相机直接提供 Y 平面灰度，省去全图 Bitmap 与 RGB 转灰度；仍按视口裁剪、旋转和场景去重。混合号码识别、ML Kit 和 ROI 快照继续使用原 Bitmap 链路，运行时切换会重新绑定输入格式。诊断补充码制、定位点坐标与实际回调记录，定位信息不作为新的结果拦截条件。
 
 连续回调用宿主中的 `ScannerView`；单次弹出用 `ScanContract` / `ScannerActivity`，ActivityResult 只返回一次。宿主销毁旧 View 时 unbind 并清除捕获 Activity 的 listener；保留的 ViewModel 持有模型和确认状态，不持有旧 View。进程死亡重新开始会话。
 

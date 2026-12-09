@@ -115,6 +115,8 @@ public class ImageDetector: NSObject {
     @objc public private(set) var lastError: NSError?
     public var onStatus: ((String) -> Void)?
     public var onDiagnostic: (([String: Any]) -> Void)?
+    /// 按需开启推理边界事件；默认关闭，供宿主关联拍照与进程内存采样。
+    public var inferenceDiagnosticsEnabled = false
     /// Optional asynchronous photo preparation. Delivery remains cancellable until this returns.
     public var prepareResult: ((DetectResult, @escaping () -> Void) -> Void)?
     public var hasResultReceiver: (() -> Bool)?
@@ -184,12 +186,18 @@ public class ImageDetector: NSObject {
             guard captured-lastDispatch >= interval else { intervalDrops += 1; releaseAdmission(); return }
             busy = true; busySinceMs = ProcessInfo.processInfo.systemUptime * 1000; localRetryMs = 0; lastDispatch = captured
             let ticket = core.ticket(capturedMs: captured); let options = detecteOptions
+            let diagnoseInference = inferenceDiagnosticsEnabled
+            if diagnoseInference { onDiagnostic?(["phase": "inferenceStart", "frameID": ticket.frame, "stage": "scan"]) }
             Task.detached { [self] in
                 do {
                     let output = try await engine.scan(sampleBuffer, region: regionRect, options: options)
-                    await MainActor.run { self.finish(output, ticket: ticket) }
+                    await MainActor.run {
+                        if diagnoseInference { self.onDiagnostic?(["phase": "inferenceEnd", "frameID": ticket.frame, "stage": "scan", "success": true]) }
+                        self.finish(output, ticket: ticket)
+                    }
                 } catch {
                     await MainActor.run {
+                        if diagnoseInference { self.onDiagnostic?(["phase": "inferenceEnd", "frameID": ticket.frame, "stage": "scan", "success": false]) }
                         if self.core?.accepts(ticket) == true && self.active {
                             self.failures += 1
                             if self.failures >= 5 { self.lastError = error as NSError; self.suspend(); self.status("failed") } else { self.status("frameFailed") }
@@ -215,11 +223,14 @@ public class ImageDetector: NSObject {
            let deadline=retryBudget.deadline(captured:ticket.capturedMs,now:now,maxAge:activeConfiguration.maxFrameAgeMs,
                                             thermalAllowed:ProcessInfo.processInfo.thermalState == .nominal || ProcessInfo.processInfo.thermalState == .fair,newerFrameReady:newer),
            core.reserveRetry(request) {
+            let diagnoseInference = inferenceDiagnosticsEnabled
+            if diagnoseInference { onDiagnostic?(["phase": "inferenceStart", "frameID": ticket.frame, "stage": "refinement"]) }
             Task.detached { [self] in
                 let start=now
                 let refined=try? await engine.refine(image,observation:output.0,region:request.box)
                 let ended=ProcessInfo.processInfo.systemUptime*1000
                 await MainActor.run {
+                    if diagnoseInference { self.onDiagnostic?(["phase": "inferenceEnd", "frameID": ticket.frame, "stage": "refinement", "success": refined != nil]) }
                     self.localRetryMs = ended-start
                     self.retryBudget.recordLocal(ended-start)
                     let valid=self.active && self.core?.accepts(ticket)==true && self.core?.acceptsRetry(request)==true && ended<=deadline
