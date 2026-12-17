@@ -28,162 +28,144 @@ final class Tests: XCTestCase {
             XCTAssertTrue(candidates.contains { $0.kind == kind && $0.value == value },"Expected \(kind); OCR: \(result.results.map(\.text))")
         }
     }
-    func testLegacyAliasesAndConfiguration() {
-        let options = DetecteOptions.virtualPhone
-        for engine in [AppleEngine(options:options),PaddleEngine(options:options)] as [ONNXEngine] {
-            let detector = ImageDetector(options:options,engines:engine)
-            XCTAssertNil(detector.lastError)
-            detector.releaseResources()
+    @MainActor func testExplicitEnginesAndAvailability() {
+        let config = ScanConfiguration()
+        config.scenario = .orderAndContact
+        config.ocrEngine = .ppocr
+        XCTAssertEqual(ImageDetector(configuration: config).lastError?.domain, "SmartScanner.Configuration")
+        config.barcodeEngine = .vision
+        XCTAssertNil(ImageDetector(configuration: config).lastError)
+        config.barcodeEngine = .mlkit
+        let expected = FrameRecognizer(ocr: .ppocr, barcode: .mlkit).availabilityError?.domain
+        XCTAssertEqual(ImageDetector(configuration: config).lastError?.domain, expected)
+    }
+
+    func testMissingTextConfidenceUsesVotes() throws {
+        let config = ScanConfiguration()
+        config.scenario = .contact
+        config.ocrEngine = .mlkit
+        config.minimumConfirmations = 2
+        let settings = try config.snapshot(providesTextConfidence: false)
+        let core = try ScanCore(settings: settings)
+        let observation = NumberParser.extract([ScanLine("13800138000", confidence: 0)])
+        let still = try XCTUnwrap(ScanCore.recognizeStill(observation, settings: settings))
+        XCTAssertEqual(still.candidates.first?.value, "13800138000")
+        XCTAssertEqual(still.method, "singleImage")
+        XCTAssertNil(core.consume(observation, ticket: core.ticket(capturedMs: 0), nowMs: 20))
+        let event = core.consume(observation, ticket: core.ticket(capturedMs: 200), nowMs: 220)
+        XCTAssertEqual(event?.hits, 2)
+        XCTAssertEqual(event?.method, "votes")
+    }
+
+    func testLiveMixedScanUsesPreviewForCodeAndNumberBoxForText() async throws {
+        final class Text: TextBackend {
+            let providesConfidence = true
+            let supportsLocalRefinement = false
+            let metrics: [String: Double] = [:]
+            func recognize(_ image: CGImage) async throws -> [ScanLine] {
+                XCTAssertEqual(image.width, 240)
+                XCTAssertEqual(image.height, 80)
+                return [ScanLine("13800138000", confidence: 0.99, box: CGRect(x: 8, y: 12, width: 170, height: 28))]
+            }
+            func release() {}
         }
-        XCTAssertEqual(DetecteOptions.secretSheet.rawValue,14)
-    }
-    func testCallerSelectsBackendWithoutFallback() {
-        let onnx = ImageDetector(options:.virtualPhone,engine:.onnx)
-        XCTAssertNil(onnx.lastError)
-        onnx.releaseResources()
-        for backend in [GoogleEngine(options:.secretSheet),GoogleEngineUpgrade(options:.secretSheet)] {
-            let detector = ImageDetector(options:.secretSheet,engines:backend)
-            XCTAssertEqual(detector.lastError?.domain,backend.availabilityError?.domain)
-            detector.reset(detecteOptions:.phoneNumber)
-            detector.retry()
-            XCTAssertEqual(detector.lastError?.domain,backend.availabilityError?.domain)
-            detector.releaseResources()
+        final class Code: CodeBackend {
+            func decode(_ image: CGImage, options: DetecteOptions) throws -> [ScanCandidate] {
+                XCTAssertEqual(image.width, 300)
+                XCTAssertEqual(image.height, 520)
+                return [ScanCandidate(kind: .barcode, value: "SS123456789", confidence: 1, direct: false,
+                                      box: CGRect(x: 15, y: 400, width: 200, height: 20), barcodeFormat: "CODE_128")]
+            }
         }
-        let ambiguous = ImageDetector(options:.virtualPhone,engines:ONNXEngine(options:.virtualPhone),GoogleEngine(options:.virtualPhone))
-        XCTAssertEqual(ambiguous.lastError?.domain,"SmartScanner.UnsupportedEngine")
-        ambiguous.releaseResources()
+
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 360, 640, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        let pixel = try XCTUnwrap(buffer)
+        let extent = CGRect(x: 0, y: 0, width: 360, height: 640)
+        CIContext().render(CIImage(color: .white).cropped(to: extent), to: pixel)
+        var description: CMVideoFormatDescription?
+        XCTAssertEqual(CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixel, &description), noErr)
+        var timing = CMSampleTimingInfo(duration: kCMTimeInvalid, presentationTimeStamp: kCMTimeZero, decodeTimeStamp: kCMTimeInvalid)
+        var sample: CMSampleBuffer?
+        XCTAssertEqual(CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pixel,
+                      try XCTUnwrap(description), &timing, &sample), noErr)
+
+        let config = ScanConfiguration()
+        config.scenario = .orderAndContact
+        config.ocrEngine = .ppocr
+        config.barcodeEngine = .vision
+        config.highConfidenceThreshold = 1
+        config.minimumConfirmations = 2
+        let settings = try config.snapshot(providesTextConfidence: true)
+        let recognizer = FrameRecognizer(text: Text(), codes: Code())
+        let (observation, _, _, _) = try await recognizer.scan(try XCTUnwrap(sample),
+            region: CGRect(x: 60, y: 100, width: 240, height: 80),
+            previewRegion: CGRect(x: 30, y: 40, width: 300, height: 520),
+            options: config.options, settings: settings)
+        let barcode = try XCTUnwrap(observation.candidates.first { $0.kind == .barcode })
+        XCTAssertEqual(barcode.box, CGRect(x: -15, y: 340, width: 200, height: 20))
+        XCTAssertFalse(observation.imageBounds.intersects(barcode.box))
+        let core = try ScanCore(settings: settings)
+        XCTAssertNil(core.consume(ScanObservation(candidates: [barcode]), ticket: core.ticket(capturedMs: 0), nowMs: 10))
+        XCTAssertNil(core.consume(observation, ticket: core.ticket(capturedMs: 200), nowMs: 210))
+        let event = core.consume(observation, ticket: core.ticket(capturedMs: 400), nowMs: 410)
+        XCTAssertEqual(event?.candidates.map(\.value), ["13800138000", "SS123456789"])
     }
-    func testGoogleUnknownConfidenceRequiresConfiguredFrames() throws {
-        let config = ScanConfiguration();config.minimumConfirmations = 2
-        config.minimumCandidateConfidence = 0.9;config.highConfidenceThreshold = 0.95
-        let google = GoogleEngine(options:.phoneNumber)
-        let settings = try google.settings(configuration:config,options:.phoneNumber)
-        XCTAssertFalse(google.providesTextConfidence)
-        XCTAssertEqual(settings.minimumConfidence,0)
-        XCTAssertEqual(settings.highConfidence,1)
-        let core = try ScanCore(settings:settings)
-        let observation = NumberParser.extract([ScanLine("13800138000",confidence:0)])
-        let first = core.ticket(capturedMs:0)
-        XCTAssertNil(core.consume(observation,ticket:first,nowMs:20))
-        let second = core.ticket(capturedMs:200)
-        let event = try XCTUnwrap(core.consume(observation,ticket:second,nowMs:220))
-        XCTAssertEqual(event.hits,2)
-        XCTAssertNotEqual(event.method,"highConfidence")
-        XCTAssertEqual(event.candidates.map(\.value),["13800138000"])
-        let onnx = try ONNXEngine(options:.phoneNumber).settings(configuration:config,options:.phoneNumber)
-        XCTAssertEqual(onnx.minimumConfidence,0.9)
-        XCTAssertEqual(onnx.highConfidence,0.95)
-        config.minimumConfirmations = 1
-        XCTAssertThrowsError(try google.settings(configuration:config,options:.phoneNumber))
-    }
-    func testGoogleActualOCRAndConfirmation() async throws {
-        let google = GoogleEngine(options:.phoneNumber)
-        if let error = google.availabilityError { throw XCTSkip(error.localizedDescription) }
-        let config = ScanConfiguration();config.minimumConfirmations = 2
-        let core = try ScanCore(settings:google.settings(configuration:config,options:.phoneNumber))
-        let format = UIGraphicsImageRendererFormat();format.scale = 1
-        let image = UIGraphicsImageRenderer(size:CGSize(width:900,height:160),format:format).image { ctx in
-            UIColor.white.setFill();ctx.fill(CGRect(x:0,y:0,width:900,height:160))
-            ("13800138000" as NSString).draw(at:CGPoint(x:40,y:30),withAttributes:[.font:UIFont.systemFont(ofSize:64),.foregroundColor:UIColor.black])
+
+    func testStaticContactUsesSingleImageWithBundledEngines() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        for engine in [OcrEngine.ppocr, .mlkit] {
+            if FrameRecognizer(ocr: engine, barcode: .disabled).availabilityError != nil { continue }
+            let config = ScanConfiguration()
+            config.scenario = .contact
+            config.ocrEngine = engine
+            let text = engine == .mlkit ? "13800138000" : "138****8000"
+            let size = CGSize(width: 1024, height: 160)
+            let image = UIGraphicsImageRenderer(size: size, format: format).image { renderer in
+                UIColor.white.setFill()
+                renderer.fill(CGRect(origin: .zero, size: size))
+                (text as NSString).draw(at: CGPoint(x: 24, y: 24),
+                    withAttributes: [.font: UIFont.systemFont(ofSize: 72), .foregroundColor: UIColor.black])
+            }
+            let result = try await ImageDetector.recognize(image: image, configuration: config)
+            XCTAssertEqual(result?.phoneNo(), text)
+            XCTAssertEqual(result?.confidenceAvailable, engine == .ppocr)
+            XCTAssertEqual(result?.confirmationCount, 1)
+            XCTAssertEqual(result?.confirmationMethod, "singleImage")
         }
-        let sample = try sampleBuffer(image)
-        for index in 0..<2 {
-            let output = try await google.scan(sample,region:.zero,options:.phoneNumber)
-            XCTAssertTrue(output.0.candidates.contains { $0.kind == .phone && $0.value == "13800138000" },"ML Kit OCR: \(output.0.sourceLines.map(\.text))")
-            XCTAssertTrue(output.0.sourceLines.allSatisfy { $0.confidence == 0 })
-            let time = Double(index)*200
-            let event = core.consume(output.0,ticket:core.ticket(capturedMs:time),nowMs:time+20,scene:output.3)
-            if index == 0 { XCTAssertNil(event) }
-            else { XCTAssertEqual(try XCTUnwrap(event).hits,2) }
+    }
+
+    func testStaticImageUsesVisionAndReturnsCodeFormat() async throws {
+        let filter = try XCTUnwrap(CIFilter(name: "CIQRCodeGenerator"))
+        filter.setValue(Data("smartscanner-vision".utf8), forKey: "inputMessage")
+        let ci = try XCTUnwrap(filter.outputImage).transformed(by: CGAffineTransform(scaleX: 12, y: 12))
+        let code = try XCTUnwrap(CIContext().createCGImage(ci, from: ci.extent))
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1
+        let size = CGSize(width: code.width+80, height: code.height+80)
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { renderer in
+            UIColor.white.setFill()
+            renderer.fill(CGRect(origin: .zero, size: size))
+            UIImage(cgImage: code).draw(at: CGPoint(x: 40, y: 40))
         }
-        google.releaseResources()
-    }
-    @MainActor func testGoogleActualBarcodeImageFromMainThread() throws {
-        let google = GoogleEngine(options:.qrcode)
-        if let error = google.availabilityError { throw XCTSkip(error.localizedDescription) }
-        let filter = try XCTUnwrap(CIFilter(name:"CIQRCodeGenerator"))
-        filter.setValue(Data("smartscanner-google-backend".utf8),forKey:"inputMessage")
-        let ci = try XCTUnwrap(filter.outputImage).transformed(by:CGAffineTransform(scaleX:12,y:12))
-        let cg = try XCTUnwrap(CIContext().createCGImage(ci,from:ci.extent))
-        let format = UIGraphicsImageRendererFormat();format.scale = 1
-        let image = UIGraphicsImageRenderer(size:CGSize(width:CGFloat(cg.width)+80,height:CGFloat(cg.height)+80),format:format).image { ctx in
-            UIColor.white.setFill();ctx.fill(CGRect(x:0,y:0,width:cg.width+80,height:cg.height+80))
-            UIImage(cgImage:cg).draw(at:CGPoint(x:40,y:40))
+        let config = ScanConfiguration()
+        config.barcodeEngine = .vision
+        let result: DetectResult?
+        do { result = try await ImageDetector.recognize(image: image, configuration: config) }
+        catch {
+            #if targetEnvironment(simulator)
+            let underlying = error as NSError
+            if String(describing: error).contains("PortraitFilters.cifilter/Contents/PkgInfo")
+                || (underlying.domain == "com.apple.Vision" && underlying.code == 9) {
+                throw XCTSkip("The iOS simulator runtime is missing the Vision/CoreImage framework resource")
+            }
+            #endif
+            throw error
         }
-        XCTAssertTrue(Thread.isMainThread)
-        let completed = expectation(description:"ML Kit image result on main thread")
-        completed.assertForOverFulfill = true
-        var callReturned = false
-        google.recognize(image:image) { result in
-            XCTAssertTrue(Thread.isMainThread)
-            XCTAssertTrue(callReturned,"图片识别应异步返回，不阻塞调用线程")
-            XCTAssertEqual(result.qrcode,"smartscanner-google-backend")
-            completed.fulfill()
-        }
-        callReturned = true
-        wait(for:[completed],timeout:10)
-        google.releaseResources()
+        XCTAssertEqual(result?.qrcode, "smartscanner-vision")
+        XCTAssertEqual(result?.barcodeFormat, "QR_CODE")
     }
-    @MainActor func testGoogleImageWithoutDependencyCompletesAsynchronously() throws {
-        let google = GoogleEngine(options:.qrcode)
-        guard google.availabilityError != nil else { throw XCTSkip("Google dependency is installed") }
-        let completed = expectation(description:"Unavailable Google image completion")
-        completed.assertForOverFulfill = true
-        var callReturned = false
-        google.recognize(image:UIImage()) { result in
-            XCTAssertTrue(Thread.isMainThread)
-            XCTAssertTrue(callReturned)
-            XCTAssertNil(result.qrcode)
-            completed.fulfill()
-        }
-        callReturned = true
-        wait(for:[completed],timeout:5)
-    }
-    private func sampleBuffer(_ image:UIImage) throws -> CMSampleBuffer {
-        let cg = try XCTUnwrap(image.cgImage)
-        var pixel:CVPixelBuffer?
-        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault,cg.width,cg.height,kCVPixelFormatType_32BGRA,nil,&pixel),kCVReturnSuccess)
-        let buffer = try XCTUnwrap(pixel)
-        CIContext().render(CIImage(cgImage:cg),to:buffer)
-        var format:CMVideoFormatDescription?
-        XCTAssertEqual(CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault,buffer,&format),noErr)
-        var timing = CMSampleTimingInfo(duration:kCMTimeInvalid,presentationTimeStamp:kCMTimeZero,decodeTimeStamp:kCMTimeInvalid)
-        var sample:CMSampleBuffer?
-        XCTAssertEqual(CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault,buffer,try XCTUnwrap(format),&timing,&sample),noErr)
-        return try XCTUnwrap(sample)
-    }
-    func testSessionConfigurationOverridesLegacyGlobals() {
-        let legacy=DetectorConfig.shared
-        let oldLineBreaks=legacy.isSupportLineBreaks,oldMinimum=legacy.virtualNumberMinimum
-        defer { legacy.isSupportLineBreaks=oldLineBreaks;legacy.virtualNumberMinimum=oldMinimum }
-        legacy.isSupportLineBreaks=true;legacy.virtualNumberMinimum=20
-        let configuration=ScanConfiguration()
-        XCTAssertFalse(configuration.snapshot(.virtualPhone).lineBreaks)
-        XCTAssertEqual(configuration.snapshot(.virtualPhone).hits(.virtual),3)
-        configuration.supportsLineBreaks=true;configuration.minimumConfirmations=2
-        XCTAssertTrue(configuration.snapshot(.virtualPhone).lineBreaks)
-        XCTAssertEqual(configuration.snapshot(.virtualPhone).hits(.virtual),2)
-        configuration.virtualConfirmations=4
-        XCTAssertEqual(configuration.snapshot(.virtualPhone).hits(.virtual),4)
-        XCTAssertEqual(configuration.snapshot(.virtualPhone).hits(.phone),2)
-        let copy=configuration.copy() as! ScanConfiguration
-        configuration.supportsLineBreaks=false
-        XCTAssertTrue(copy.snapshot(.virtualPhone).lineBreaks)
-    }
-    func testClippingUsesImageCoordinates() {
-        let format=UIGraphicsImageRendererFormat();format.scale=1
-        let image=UIGraphicsImageRenderer(size:CGSize(width:300,height:120),format:format).image { ctx in
-            UIColor.white.setFill();ctx.fill(CGRect(x:0,y:0,width:300,height:120))
-            UIColor.black.setFill();ctx.fill(CGRect(x:25,y:0,width:4,height:8))
-        }
-        let engine=ONNXEngine(options:.virtualPhone)
-        let top=ScanLine("13800138000",confidence:0.99,box:CGRect(x:20,y:0,width:240,height:20))
-        XCTAssertFalse(engine.analyze([top],image:image.cgImage!).fields[0].risks.contains(.clipped))
-        let virtual=ScanLine("13800138000转1234",confidence:0.99,box:top.box)
-        XCTAssertFalse(engine.analyze([virtual],image:image.cgImage!).fields[0].risks.contains(.clipped))
-        let bottom=ScanLine("13800138000",confidence:0.99,box:CGRect(x:20,y:100,width:240,height:20))
-        XCTAssertFalse(engine.analyze([bottom],image:image.cgImage!).fields[0].risks.contains(.clipped))
-    }
+
     func testBundledONNXWrappedPhone() async throws {
         let manager=ORTSessionManager();try await manager.loadModels()
         let engine=try OCREngine(sessionManager:manager)
@@ -201,8 +183,7 @@ final class Tests: XCTestCase {
             let xs=r.polygon.map{CGFloat($0[0])},ys=r.polygon.map{CGFloat($0[1])}
             return ScanLine(r.text,confidence:Double(r.confidence),box:CGRect(x:xs.min()!,y:ys.min()!,width:xs.max()!-xs.min()!,height:ys.max()!-ys.min()!))
         }
-        let parser=ONNXEngine(options:.virtualPhone);parser.lineBreaks=true
-        XCTAssertEqual(parser.analyze(lines,image:image.cgImage!).candidates.map(\.value),["18379957195"],"OCR: \(output.results.map(\.text))")
+        XCTAssertEqual(ScanImageAnalysis.analyze(lines,image:image.cgImage!,lineBreaks:true,phoneLineBreaks:nil,extensionLineBreaks:nil).candidates.map(\.value),["18379957195"],"OCR: \(output.results.map(\.text))")
     }
 
     // Optional private development corpus, injected into the simulator app's Documents/replay.
@@ -213,7 +194,6 @@ final class Tests: XCTestCase {
         let manifest=try JSONSerialization.jsonObject(with:Data(contentsOf:root.appendingPathComponent("manifest.json"))) as! [[String:String]]
         let manager=ORTSessionManager();try await manager.loadModels();let engine=try OCREngine(sessionManager:manager)
         var params=OCRRuntimeParams.noOverrides;params.textDetLimitSideLen=640;params.textDetLimitType="max";params.textRecBatchSize=1;params.textRecScoreThresh=0.5
-        let parser=ONNXEngine(options:.virtualPhone);parser.lineBreaks=true
         var reports:[[String:Any]]=[]
         for row in manifest {
             let image=UIImage(contentsOfFile:root.appendingPathComponent(row["file"]!).path)!.cgImage!
@@ -222,7 +202,7 @@ final class Tests: XCTestCase {
                 let xs=r.polygon.map{CGFloat($0[0])},ys=r.polygon.map{CGFloat($0[1])}
                 return ScanLine(r.text,confidence:Double(r.confidence),box:CGRect(x:xs.min()!,y:ys.min()!,width:xs.max()!-xs.min()!,height:ys.max()!-ys.min()!))
             }
-            let observation=parser.analyze(lines,image:image)
+            let observation=ScanImageAnalysis.analyze(lines,image:image,lineBreaks:true,phoneLineBreaks:nil,extensionLineBreaks:nil)
             let core=try ScanCore(settings:ScanSettings());var delivered:[String]=[]
             for index in 0..<3 {
                 let time=Double(index)*200

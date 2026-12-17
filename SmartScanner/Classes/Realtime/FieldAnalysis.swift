@@ -3,8 +3,14 @@ import CoreGraphics
 
 public enum FieldRisk: String, Hashable { case incompleteExtension, ambiguous, privacy, clipped }
 public struct ScanField {
+    // Observation-local row identity. The estimated split is only used for aiming.
+    var sharedStart:Int?
+    var sharedEnd:(row:Int,x:CGFloat)?
     var partitionSource:Int?
     var partitionIndex:Int?
+    // Matching weak evidence can preserve a live vote, but never contributes one.
+    var uncertainPrivacyKey: String?
+    var recoveredMask = false
     public let anchor: CGRect
     public let box: CGRect
     public let candidates: [ScanCandidate]
@@ -31,6 +37,9 @@ final class FieldTracker {
         var hint: String
         var revision: UInt64 = 0
         var risks = Set<FieldRisk>()
+        // Confirmation may clear a mask read error, but must never authorize dialing it.
+        var restrictedToPrivacy = false
+        var recoveredTail: String?
         var needsVirtual = false
         var recovering = false
         var retried = false
@@ -68,6 +77,8 @@ final class FieldTracker {
         return edits+(x.count-i)+(y.count-j)<=1
     }
     func matches(_ r: Record, _ f: ScanField) -> Bool {
+        // A weak mask without a prefix must not lock the next label at this position.
+        if let tail = r.recoveredTail, f.baseHint.count == 11, !f.baseHint.hasSuffix(tail) { return false }
         let compatible = r.hint.isEmpty || f.baseHint.isEmpty || r.hint.hasPrefix(f.baseHint) || f.baseHint.hasPrefix(r.hint)
         // Distinct complete main numbers own separate histories, including one-digit differences.
         guard compatible || (!r.risks.isEmpty && min(r.hint.count,f.baseHint.count)<11 && possibleOCRError(r.hint,f.baseHint)) else { return false }
@@ -113,10 +124,22 @@ final class FieldTracker {
             if compatible && !f.baseHint.isEmpty { r.hint = f.baseHint }
             let signature=f.candidates.map(\.key).sorted().joined(separator:"|")
             if !signature.isEmpty {
-                if !r.signature.isEmpty && signature != r.signature { r.revision &+= 1;invalidated.insert(id);r.recovering=true }
+                if !r.signature.isEmpty && signature != r.signature {
+                    if r.signature.hasPrefix("privacy:") { voteInvalidated.insert(id) }
+                    r.revision &+= 1;invalidated.insert(id);r.recovering=true
+                }
                 r.signature=signature
             }
-            if !f.risks.isEmpty {
+            if f.recoveredMask { r.restrictedToPrivacy = true }
+            if f.privacyOnly, r.restrictedToPrivacy, let value = f.candidates.first?.value {
+                r.recoveredTail = String(value.suffix(4))
+            }
+            if f.risks == [.privacy], f.uncertainPrivacyKey == r.signature, selected == id {
+                // Cancel undelivered results. Existing votes still expire on their original schedule.
+                invalidated.insert(id)
+                r.restrictedToPrivacy = true
+                r.recoveredTail = String(r.signature.suffix(4))
+            } else if !f.risks.isEmpty {
                 if !f.risks.isSubset(of:r.risks) || r.recovering { r.revision &+= 1 }
                 r.risks.formUnion(f.risks); r.recovering = false
                 r.needsVirtual = r.needsVirtual || f.risks.contains(.incompleteExtension) || f.risks.contains(.ambiguous)
@@ -171,27 +194,46 @@ final class FieldTracker {
             let ranked = pairs.sorted { distance($0) < distance($1) }
             let h = max(ranked[0].0.anchor.height, ranked[1].0.anchor.height)
             if distance(ranked[1])-distance(ranked[0]) >= h && !ranked[0].0.box.intersects(ranked[1].0.box) { chosen = ranked[0] }
+            if pairs.count == 2, complete.count == 2,
+               let split=pairs[0].0.sharedEnd, pairs[1].0.sharedStart == split.row {
+                let row=pairs[1].0.anchor
+                if abs(center.y-row.midY)>row.height*0.25 {
+                    chosen=center.y<row.midY ? pairs[0] : pairs[1]
+                } else if abs(center.x-split.x)>row.height*0.25 {
+                    chosen=center.x<split.x ? pairs[0] : pairs[1]
+                }
+            }
             if let current = pairs.first(where: { $0.1 == selected }), current.0.risks.isEmpty { chosen = current }
         }
         guard let value = chosen else {
             if let old=selected { invalidated.insert(old) };selected=nil;return nil
         }
-        if let old = selected, old != value.1 { invalidated.insert(old) }
+        if let old = selected, old != value.1 {
+            invalidated.insert(old)
+            if records[old]?.signature.hasPrefix("privacy:") == true { voteInvalidated.insert(old) }
+        }
         selected = value.1
         return (value.0,records[value.1]!)
     }
     /// Only consume() calls this, once per distinct frame. Raw/local observations never vote.
     func confirmClean(_ id:UUID, field:ScanField, frame:UInt64, now:Double, required:Int, window:Double) {
-        guard var r=records[id],selected==id,!r.risks.isEmpty,!r.risks.contains(.privacy),field.risks.isEmpty,!field.candidates.isEmpty else { return }
+        guard var r=records[id], !r.risks.isEmpty, canConfirm(id,field:field) else { return }
         let signature=field.candidates.map(\.key).sorted().joined(separator:"|")
         if r.cleanSignature != signature || r.cleanFrame >= frame || now-r.cleanTime>window { r.cleanCount=0 }
         r.cleanSignature=signature;r.cleanFrame=frame;r.cleanTime=now;r.cleanCount+=1;r.recovering=true
-        if r.cleanCount>=required { r.risks.removeAll();r.needsVirtual=false }
+        if r.cleanCount>=required {
+            if r.risks.contains(.privacy) { r.restrictedToPrivacy = true }
+            r.risks.removeAll()
+            r.needsVirtual=false
+        }
         records[id]=r
     }
     func canConfirm(_ id:UUID, field:ScanField) -> Bool {
         guard let r=records[id],selected==id,field.risks.isEmpty,!field.candidates.isEmpty else { return false }
-        return !r.risks.contains(.privacy)
+        if r.restrictedToPrivacy || r.risks.contains(.privacy) {
+            return field.privacyOnly && field.candidates.count == 1 && field.candidates[0].kind == .privacy
+        }
+        return true
     }
     func didDeliver(_ id:UUID) { guard var r=records[id] else { return };r.recovering=false;r.cleanCount=0;records[id]=r }
     func allows(_ id:UUID, revision:UInt64) -> Bool { guard let r=records[id] else { return false }; return selected == id && r.revision == revision && r.risks.isEmpty }

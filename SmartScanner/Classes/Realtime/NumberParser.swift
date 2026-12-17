@@ -25,6 +25,66 @@ public enum NumberParser {
         guard let range = Range(match.range(at: group), in: text) else { return "" }; return String(text[range])
     }
     private static func digits(_ text: String) -> String { text.filter { $0 >= "0" && $0 <= "9" } }
+    // Normalize before voting so OCR variations in the mask share one key.
+    private static func privacyValue(prefix: String, tail: String) -> String {
+        let visible = prefix.isEmpty ? "1" : prefix
+        return visible + String(repeating: "*", count: 7 - visible.count) + tail
+    }
+    // Only a number the caller accepts can take priority over a masked row.
+    // Work on individual OCR lines, never on concatenated rows or corrected digits.
+    static func recoveringPrivacy(_ input: ScanObservation, kinds: Set<ScanKind>) -> ScanObservation {
+        guard kinds.contains(.privacy), !input.sourceLines.isEmpty, input.sourceLines.count <= 64,
+              !input.candidates.contains(where: { !$0.kind.isCode && kinds.contains($0.kind) }) else { return input }
+        var fields = input.fields
+        var candidates = input.candidates
+        for line in input.sourceLines {
+            let raw = line.text
+            guard raw.utf16.count <= 128, raw.contains(where: { $0.isNumber }), !raw.contains(where: { $0.isNewline }),
+                  !input.clippedBoxes.contains(where: { line.box.contains($0) }),
+                  let m = matches(#"^([^\d\r\n]*?)(1(?:[3-9][0-9]?)?)?([*＊xX×•·^_斗米关大美长女本水冰#$+][^\d\s]{1,5}[*＊xX×•·^_斗米关大美长女本水冰#$+])([0-9]{4})(?:[\s（(，,；;][^\d\r\n]*)?$"#, raw).first else { continue }
+            let before = part(m, 1, raw), prefix = part(m, 2, raw)
+            let body = part(m, 3, raw), tail = part(m, 4, raw)
+            guard matches(#"(?:[a-z]|地址|单号|金额|合计|实付)[：:\s]*$"#, before).isEmpty,
+                  !prefix.isEmpty || before.isEmpty || before.last.map({ " ：:\t".contains($0) }) == true else { continue }
+            let marks = "*＊xX×•·^"
+            let strong = body.contains { marks.contains($0) } &&
+                body.allSatisfy { "*＊xX×•·^_斗米关大美长女本水#$+".contains($0) }
+            if !strong {
+                // A real star among misread stars is positive evidence too. Allow
+                // one interior substitution only within a dense repeated mask.
+                let glyphs = body.filter { "斗米关大美长女本水冰".contains($0) || marks.contains($0) }
+                let minimum = prefix.isEmpty ? 5 : 4
+                guard glyphs.count >= minimum, glyphs.count > Set(glyphs).count,
+                      body.count - glyphs.count <= 1,
+                      body.allSatisfy({ $0.isLetter || marks.contains($0) }) else { continue }
+            }
+            guard !fields.contains(where: { $0.anchor != line.box && $0.box.contains(line.box) }) else { continue }
+            let indices = fields.indices.filter { fields[$0].anchor == line.box }
+            guard indices.count <= 1 else { continue }
+            if let index = indices.first {
+                let old = fields[index]
+                guard old.candidates.isEmpty, old.risks.isEmpty || old.risks == [.privacy],
+                      old.baseHint.isEmpty || old.baseHint == prefix || old.baseHint == prefix + tail else { continue }
+                fields.remove(at: index)
+            }
+            let scores = zip(raw, line.characterConfidences).filter { $0.0.isNumber }.map { $0.1 }
+            let score = scores.count == prefix.count + 4 ? min(line.confidence, scores.reduce(0,+) / Double(scores.count)) : line.confidence
+            let candidate = ScanCandidate(kind: .privacy, value: privacyValue(prefix: prefix, tail: tail),
+                                          confidence: score, direct: false, box: line.box)
+            var field = ScanField(anchor: line.box, box: line.box, candidates: [candidate], baseHint: prefix, privacyOnly: true)
+            field.recoveredMask = !strong
+            fields.append(field)
+            candidates.append(candidate)
+        }
+        guard candidates.count != input.candidates.count else { return input }
+        var result = ScanObservation(candidates: candidates, extensionBases: input.extensionBases, sceneChanged: input.sceneChanged,
+                                     fields: fields, sourceLines: input.sourceLines, imageBounds: input.imageBounds, clippedBoxes: input.clippedBoxes)
+        result.layoutMetrics = input.layoutMetrics
+        result.layoutMetrics["layoutCandidateCount"] = Double(candidates.filter { !$0.kind.isCode }.count)
+        result.layoutMetrics["targetCount"] = Double(fields.count)
+        result.layoutMetrics["layoutReasonCode"] = 0
+        return result
+    }
     private static func allowed(_ match: NSTextCheckingResult, _ text: String, trailingBoundary: Bool = true) -> Bool {
         let ns = text as NSString
         let before = ns.substring(to: match.range.location)
@@ -56,7 +116,7 @@ public enum NumberParser {
             for m in matches(phone, text) where allowed(m, text) { append(.phone, digits(part(m, 0, text)), m) }
             for m in matches(#"(?:1[3-9][0-9][*＊xX×•·]{3,7}[0-9]{4}|1[*＊xX×•·]{6}[0-9]{4})"#, text) where allowed(m, text) {
                 let raw = part(m, 0, text)
-                let value = String(raw.prefix(raw.dropFirst().first?.isNumber == true ? 3 : 1)) + (raw.dropFirst().first?.isNumber == true ? "****" : "******") + String(raw.suffix(4))
+                let value = privacyValue(prefix: String(raw.prefix(while: { $0.isNumber })), tail: String(raw.suffix(4)))
                 append(.privacy, value, m)
             }
         }
@@ -114,14 +174,14 @@ public extension NumberParser {
             }
             return v
         }
-        func mask(_ s:String)->(String,String,String,Bool)? {
+        func mask(_ s:String)->(String,String,Bool)? {
             guard let m=re(#"^([0-9]{0,3})([^0-9\s]+)([0-9]{0,4})$"#,s).first else { return nil }
             let prefix=text(m,1,s),body=text(m,2,s),tail=text(m,3,s)
             let strong=body.contains { "*＊xX×•·^".contains($0) }
             let weak=Set("*＊xX×•·^_斗米关大美长女本水#+$okatOKAT")
             // Asterisks in a masked name do not make the whole line a phone mask.
             guard body.allSatisfy({ weak.contains($0) || (!$0.isLetter && !$0.isNumber && !$0.isWhitespace) }) else { return nil }
-            return (prefix,body,tail,strong)
+            return (prefix,tail,strong)
         }
         func extensionTail(_ s:String)->Bool {
             !re(#"^\s*(?:(?:车?[转专]|分机|ext\.?)[：:\s]*[0-9]{0,4}|[^0-9\s]{0,1}\s*[0-9]{1,4}|[^\p{L}0-9\s]{1,4})\s*$"#,s).isEmpty
@@ -200,9 +260,48 @@ public extension NumberParser {
         rows.sort { $0.box.minY == $1.box.minY ? $0.box.minX<$1.box.minX : $0.box.minY<$1.box.minY }
         let extractMs=(ProcessInfo.processInfo.systemUptime-started)*1000
         var fields:[ScanField]=[]; var all:[ScanCandidate]=[]; var hints=Set<String>()
+        // Only the exact missing main digits followed by a separator and an
+        // extension can override the weak mask classification of a short row.
+        func completesMain(_ value:String, missing:Int) -> Bool {
+            guard joinPhone, (1...10).contains(missing), value.count <= 24,
+                  let m=re(#"^([0-9]{1,10})\s*[_~〜,，.-]\s*[0-9]{3,4}$"#,value).first else { return false }
+            let prefix=text(m,1,value)
+            return prefix.count == missing && !(missing == 3 && startsNumber(prefix))
+        }
+        // Without a visible boundary, require the next row to corroborate the split.
+        func sharedRow(_ value:String, missing:Int, index:Int) -> (String,String)? {
+            guard joinPhone, (1...10).contains(missing), value.count <= 40,
+                  value.count >= missing+6, value.prefix(missing).allSatisfy({ $0.isNumber }) else { return nil }
+            let rest=String(value.dropFirst(missing))
+            guard let m=re(#"^\s*(?:转|分机|ext\.?|[_~〜,，.-])?\s*([0-9]{3,4})(\s*[;；,，/|]?\s*)(1[3-9][0-9]{1,8})$"#,rest).first,
+                  let range=Range(m.range(at:1),in:rest) else { return nil }
+            let right=text(m,3,rest)
+            if text(m,2,rest).isEmpty {
+                guard index+1<rows.count, adjacent(rows[index],rows[index+1]),
+                      completesMain(rows[index+1].text,missing:11-right.count) else { return nil }
+            }
+            return (String(value.prefix(missing))+String(rest[..<range.upperBound]),right)
+        }
+        var sharedStart:Int?
         var i=0
         while i<rows.count {
-            let first=rows[i]; var group=[first]; let firstPayload=payload(first.text)
+            let beginsShared=sharedStart
+            sharedStart=nil
+            var sharedEnd:(row:Int,x:CGFloat)?
+            var first=rows[i]
+            // The upper main number can be outside the viewfinder. Recover
+            // only a delimited second prefix confirmed by the row below.
+            if joinPhone, i+1<rows.count, first.text.count<=40,
+               first.text.contains(where: { ";；,，/|".contains($0) }),
+               let m=re(#"^[0-9]{1,10}\s*(?:转|分机|ext\.?|[_~〜,，.-])\s*[0-9]{3,4}\s*[;；,，/|]\s*(1[3-9][0-9]{1,8})$"#,first.text).first,
+               adjacent(first,rows[i+1]) {
+                let right=text(m,1,first.text)
+                if completesMain(rows[i+1].text,missing:11-right.count) {
+                    first.text=right
+                    first.split=true
+                }
+            }
+            var group=[first]; let firstPayload=payload(first.text)
             if address(first.text) { i+=1;continue }
             let firstMask=mask(firstPayload)
             let legacy=lexicalExtract([ScanLine(firstPayload,confidence:first.confidence,box:first.box)]).candidates
@@ -221,7 +320,9 @@ public extension NumberParser {
                     let independent=lexicalExtract([ScanLine(p,confidence:next.confidence)]).candidates.contains { $0.kind == .phone || $0.kind == .virtual }
                     if independent { fieldBoundaries+=1;break }
                     guard adjacent(group.last!,next) else { outsideNeighborhood+=1;break }
-                    guard !labeled(next.text),!address(next.text),mask(p)==nil else { fieldBoundaries+=1;break }
+                    guard !labeled(next.text),!address(next.text) else { fieldBoundaries+=1;break }
+                    let consumed=digits(group.map { payload($0.text) }.joined()).count
+                    if mask(p) != nil && !completesMain(p,missing:11-consumed) { fieldBoundaries+=1;break }
                     // Competing continuation fragments in the same row must not
                     // be resolved by OCR iteration order.
                     if j+1<rows.count {
@@ -232,7 +333,14 @@ public extension NumberParser {
                             associationLimited=true;break
                         }
                     }
-                    let consumed=digits(group.map { payload($0.text) }.joined()).count
+                    if let (left,right)=sharedRow(p,missing:11-consumed,index:j) {
+                        let fraction=CGFloat(left.count)/CGFloat(p.count)
+                        sharedEnd=(j,next.box.minX+next.box.width*fraction)
+                        sharedStart=j
+                        group.append(Row(text:left,box:next.box,confidence:next.confidence,split:true))
+                        rows[j]=Row(text:right,box:next.box,confidence:next.confidence,split:true)
+                        break
+                    }
                     // At most one standalone marker; path size is bounded by 15
                     // actual digits, rather than a fixed number of printed rows.
                     if digits(p).isEmpty && (consumed<11 || !joinExtension || group.contains(where:{digits(payload($0.text)).isEmpty})) { break }
@@ -271,19 +379,20 @@ public extension NumberParser {
                 var digitScore=score;var safeDirect=direct && !associationLimited
                 if group.count==1,!first.split,let source=lines.first(where:{$0.box==first.box && $0.text==first.text}),source.characterConfidences.count==source.text.count {
                     let scores=zip(source.text,source.characterConfidences).filter{$0.0 >= "0" && $0.0 <= "9"}.map{$0.1}
-                    let numberScores=Array(scores.prefix(value.filter { $0 >= "0" && $0 <= "9" }.count))
+                    // The fallback leading 1 has no OCR confidence. Score only observed digits.
+                    let numberScores = kind == .privacy ? Array(scores.suffix(base.count + 4)) :
+                        Array(scores.prefix(value.filter { $0 >= "0" && $0 <= "9" }.count))
                     if !numberScores.isEmpty { digitScore=min(score,numberScores.reduce(0,+)/Double(numberScores.count));safeDirect=safeDirect && (numberScores.min() ?? 0)>=0.90 }
                 }
                 candidates.append(ScanCandidate(kind:kind,value:value,confidence:digitScore,direct:safeDirect,box:box))
             }
             if let masked=mask(compact) {
                 privacyOnly=true
-                let (prefix,body,tail,strong)=masked
+                let (prefix,tail,strong)=masked
                 base=prefix
                 if strong && tail.count==4 {
-                    let standard3 = prefix.count==3 && !re(#"^1[3-9][0-9]$"#,prefix).isEmpty && body.count>=3 && body.count<=7
-                    let standard1 = prefix=="1" && body.count==6 && body.allSatisfy { "*＊xX×•·".contains($0) }
-                    emit(.privacy,prefix+(standard3 ? "****" : (standard1 ? "******" : "*"))+tail)
+                    if matches(#"^1(?:[3-9][0-9]?)?$"#, prefix).isEmpty { base = "" }
+                    emit(.privacy,privacyValue(prefix:base,tail:tail))
                 } else { risks.insert(.privacy) }
             } else {
                 // Use original lexical boundaries for contextual lines and reject courier IDs.
@@ -313,6 +422,9 @@ public extension NumberParser {
                             } else if contextSuffix(rest) && !(validGap && (3...4).contains(ext.count) && after.allSatisfy({ $0.isNumber || $0.isWhitespace })) {
                                 emit(.phone,base,false)
                             } else if rest.isEmpty { emit(.phone,base,!re(#"^1[3-9][0-9]"#,numeric).isEmpty && group.count==1 && !first.split && normalize(first.text)==first.text && (first.text.trimmingCharacters(in:.whitespacesAndNewlines)==firstPayload || labeled(first.text))) }
+                            else if ext.isEmpty && rest.allSatisfy({ $0.isWhitespace || "._-，,。:：/／|｜".contains($0) }) {
+                                emit(.phone, base, false)
+                            }
                             else if ext.isEmpty || ext.count<3 { risks.insert(.incompleteExtension); hints.insert(base) }
                             else if (3...4).contains(ext.count) && after.allSatisfy({ $0.isNumber || $0.isWhitespace }) && validGap {
                                 do { emit(.virtual,base+"转"+ext,!(gap.trimmingCharacters(in:.whitespaces).isEmpty && ext.count==4 && (ext.hasPrefix("4") || ext.hasPrefix("5"))) && legacy.contains { $0.kind == .virtual && $0.value == base+"转"+ext && $0.direct } && group.count==1 && !first.split && normalize(first.text)==first.text && (first.text.trimmingCharacters(in:.whitespacesAndNewlines)==firstPayload || labeled(first.text)));hints.insert(base) }
@@ -340,6 +452,12 @@ public extension NumberParser {
             if associationLimited && candidates.isEmpty && !base.isEmpty { risks.insert(.ambiguous) }
             if !candidates.isEmpty || !base.isEmpty || !risks.isEmpty {
                 var field=ScanField(anchor:first.box,box:box,candidates:candidates,risks:risks,baseHint:base,interior:interior,privacyOnly:privacyOnly)
+                if privacyOnly, group.count == 1, risks == [.privacy],
+                   let weak = re(#"^(1(?:[3-9][0-9]?)?)?[斗米关大美长女本水]{2,7}([0-9]{4})$"#, compact).first {
+                    field.uncertainPrivacyKey = "privacy:" + privacyValue(prefix: base, tail: text(weak, 2, compact))
+                }
+                field.sharedStart=beginsShared
+                field.sharedEnd=sharedEnd
                 if group.count==1 { field.partitionSource=first.partitionSource;field.partitionIndex=first.partitionIndex }
                 fields.append(field);all+=candidates
             }

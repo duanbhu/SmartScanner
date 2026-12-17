@@ -33,5 +33,3 @@ Example/SmartScanner.xcworkspace/
 # Native build caches
 .build/
 .swiftpm/
-android/.gradle/
-android/local.properties

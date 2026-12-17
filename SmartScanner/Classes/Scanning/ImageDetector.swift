@@ -8,34 +8,10 @@
 import UIKit
 import CoreMedia
 
-public protocol DetecteEngineProtocol {
-    
-    typealias Handler = (UIImage?) -> ()
-    
-    /// 图像识别
-    /// - Parameters:
-    ///   - sampleBuffer: 图像
-    ///   - regionRect: 识别区域-- 仅针对文本， 条码、二维码为全屏扫
-    ///   - response: 识别结果
-    ///   - handle: 识别后处理回调
-    func recognize(sampleBuffer: CMSampleBuffer, regionRect: CGRect, handle: @escaping Handler)
-    
-    func response(_ response: inout RecognitionResponse)
-    
-    func reset(detecteOptions: DetecteOptions)
-    
-    /// 释放引擎内部占用的模型或缓存资源；默认实现为空。
-    func releaseResources()
-    
-    /// 识别图片，目前仅处理条码、二维码；completion 可在方法返回后异步调用。
-    func recognize(image: UIImage, completion: @escaping (DetectResult) -> ())
-}
-
 @objc(SmartScannerImageDetector)
 public class ImageDetector: NSObject {
     public typealias CompletionHandler = (DetectResult) -> Void
-    var detecteOptions: DetecteOptions
-    private let engine: RealtimeRecognitionEngine
+    private var engine: FrameRecognizer
     private var callback: CompletionHandler?
     private var configuration = ScanConfiguration()
     private var activeConfiguration = ScanConfiguration()
@@ -47,6 +23,9 @@ public class ImageDetector: NSObject {
     private var lastDispatch = -Double.infinity
     private let admission = NSLock()
     private var admitted = false
+    private typealias Frame = (sample: CMSampleBuffer, textRegion: CGRect, previewRegion: CGRect, captured: Double, generation: UInt64)
+    private var pendingFrame: Frame?
+    private var frameGeneration: UInt64 = 0
     private var latestCaptured = -Double.infinity
     private var sourceFrames = 0
     private var busyDrops = 0
@@ -115,21 +94,19 @@ public class ImageDetector: NSObject {
     @objc public private(set) var lastError: NSError?
     public var onStatus: ((String) -> Void)?
     public var onDiagnostic: (([String: Any]) -> Void)?
+    /// Opt-in mixed scanning diagnostics including decoded values. Disabled by default.
+    public var onPairDiagnostic: (([String: Any]) -> Void)?
     /// 按需开启推理边界事件；默认关闭，供宿主关联拍照与进程内存采样。
     public var inferenceDiagnosticsEnabled = false
     /// Optional asynchronous photo preparation. Delivery remains cancellable until this returns.
     public var prepareResult: ((DetectResult, @escaping () -> Void) -> Void)?
     public var hasResultReceiver: (() -> Bool)?
 
-    public init(options: DetecteOptions, engines: DetecteEngineProtocol...) {
-        detecteOptions = options
-        engine = engines.first as? RealtimeRecognitionEngine ?? ONNXEngine(options: options)
+    @objc public init(configuration: ScanConfiguration) {
+        let snapshot = configuration.copy() as! ScanConfiguration
+        self.configuration = snapshot
+        engine = FrameRecognizer(ocr: snapshot.ocrEngine, barcode: snapshot.barcodeEngine)
         super.init()
-        if engines.count > 1 || engines.contains(where: { !($0 is RealtimeRecognitionEngine) }) {
-            rejectEngineSelection()
-        }
-        if lastError == nil { lastError = engine.availabilityError }
-        if lastError != nil { active = false }
         rebuild()
         cleanupTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.core?.cleanup(nowMs: ProcessInfo.processInfo.systemUptime*1000) }
         let center = NotificationCenter.default
@@ -143,54 +120,73 @@ public class ImageDetector: NSObject {
             else if !self.manualPause && !self.stopped && UIApplication.shared.applicationState == .active { self.active = true; self.status("scanning") }
         })
     }
-    public convenience init(options: DetecteOptions, engine: ScannerEngine) {
-        let backend: DetecteEngineProtocol = engine == .google ? GoogleEngine(options:options) : ONNXEngine(options:options)
-        self.init(options:options, engines:backend)
-    }
-    func rejectEngineSelection() {
-        lastError = NSError(domain:"SmartScanner.UnsupportedEngine",code:1,
-                            userInfo:[NSLocalizedDescriptionKey:"Select exactly one built-in recognition engine"])
-        active = false
-        core?.invalidate()
-    }
     deinit { cleanupTimer?.invalidate(); observers.forEach { NotificationCenter.default.removeObserver($0) } }
     private func main(_ work: @escaping () -> Void) { if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) } }
     private func rebuild() {
-        guard !detecteOptions.isEmpty else { core = nil; return }
+        discardPendingFrame()
+        failures = 0
+        lastDispatch = -Double.infinity
         do {
-            guard lastError?.domain != "SmartScanner.UnsupportedEngine" else { return }
-            if let error = engine.availabilityError { lastError = error; active = false; status("engineUnavailable"); return }
-            lastError = nil
+            if let error = engine.availabilityError { throw error }
             activeConfiguration = configuration.copy() as! ScanConfiguration
-            let settings = try engine.settings(configuration:activeConfiguration, options:detecteOptions)
-            if let core = core { try core.reset(settings: settings) } else { core = try ScanCore(settings: settings) }
-            engine.lineBreaks = settings.lineBreaks
-            engine.phoneLineBreaks=settings.phoneLineBreaks; engine.extensionLineBreaks=settings.extensionLineBreaks
-        } catch { lastError = error as NSError; active = false; status("invalidConfiguration") }
+            let settings = try activeConfiguration.snapshot(providesTextConfidence: engine.providesTextConfidence)
+            if let core { try core.reset(settings: settings) } else { core = try ScanCore(settings: settings) }
+            lastError = nil
+            active = !manualPause && !stopped && UIApplication.shared.applicationState != .background
+                && ProcessInfo.processInfo.thermalState != .critical
+        } catch {
+            core?.invalidate()
+            lastError = error as NSError; active = false
+            status(lastError?.domain == "SmartScanner.EngineUnavailable" ? "engineUnavailable" : "invalidConfiguration")
+        }
     }
     @objc public func setConfiguration(_ configuration: ScanConfiguration) {
         let snapshot = configuration.copy() as! ScanConfiguration
-        main { self.configuration = snapshot; self.rebuild() }
+        main {
+            if self.configuration.ocrEngine != snapshot.ocrEngine || self.configuration.barcodeEngine != snapshot.barcodeEngine {
+                self.engine.releaseResources()
+                self.engine = FrameRecognizer(ocr: snapshot.ocrEngine, barcode: snapshot.barcodeEngine)
+            }
+            self.configuration = snapshot
+            self.rebuild()
+        }
     }
     @discardableResult public func completion(_ completion: @escaping CompletionHandler) -> Self { main { self.callback = completion }; return self }
     public func recognize(sampleBuffer: CMSampleBuffer, regionRect: CGRect) {
+        recognize(sampleBuffer: sampleBuffer, regionRect: regionRect, previewRegion: .zero)
+    }
+
+    /// Supply the visible preview rectangle in frame pixels for an aspect-fill preview.
+    public func recognize(sampleBuffer: CMSampleBuffer, regionRect: CGRect, previewRegion: CGRect) {
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds*1000
         let captured = pts.isFinite && pts > 0 ? pts : ProcessInfo.processInfo.systemUptime*1000
         admission.lock(); latestCaptured=max(latestCaptured,captured)
         sourceFrames += 1; lastArrivalMs = ProcessInfo.processInfo.systemUptime * 1000
         if let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) { sourceSize = CGSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel)) }
         diagnosticROI = regionRect.size
-        guard !admitted else { busyDrops += 1; admission.unlock(); return }; admitted = true; admission.unlock()
-        main { [self] in
-            guard active, lastError == nil, let core = core, !core.completed, !busy else { gateDrops += 1; releaseAdmission(); return }
+        let frame: Frame = (sampleBuffer, regionRect, previewRegion, captured, frameGeneration)
+        guard !admitted else { busyDrops += 1; pendingFrame = frame; admission.unlock(); return }
+        admitted = true
+        admission.unlock()
+        dispatch(frame)
+    }
+
+    private func dispatch(_ frame: Frame) {
+        let (sampleBuffer, regionRect, previewRegion, captured, generation) = frame
+        DispatchQueue.main.async { [self] in
+            guard generation == frameGeneration, active, lastError == nil, let core = core, !core.completed, !busy,
+                  ProcessInfo.processInfo.systemUptime*1000-captured <= activeConfiguration.maxFrameAgeMs else {
+                gateDrops += 1; releaseAdmission(); return
+            }
             guard captured-lastDispatch >= interval else { intervalDrops += 1; releaseAdmission(); return }
             busy = true; busySinceMs = ProcessInfo.processInfo.systemUptime * 1000; localRetryMs = 0; lastDispatch = captured
-            let ticket = core.ticket(capturedMs: captured); let options = detecteOptions
+            let ticket = core.ticket(capturedMs: captured); let options = activeConfiguration.options
+            let engine = self.engine, settings = core.settings
             let diagnoseInference = inferenceDiagnosticsEnabled
             if diagnoseInference { onDiagnostic?(["phase": "inferenceStart", "frameID": ticket.frame, "stage": "scan"]) }
             Task.detached { [self] in
                 do {
-                    let output = try await engine.scan(sampleBuffer, region: regionRect, options: options)
+                    let output = try await engine.scan(sampleBuffer, region: regionRect, previewRegion: previewRegion, options: options, settings: settings)
                     await MainActor.run {
                         if diagnoseInference { self.onDiagnostic?(["phase": "inferenceEnd", "frameID": ticket.frame, "stage": "scan", "success": true]) }
                         self.finish(output, ticket: ticket)
@@ -212,7 +208,21 @@ public class ImageDetector: NSObject {
         let thermal = ProcessInfo.processInfo.thermalState
         return max(activeConfiguration.recognitionIntervalMs, thermal == .serious ? 500 : (thermal == .fair ? 300 : 0))
     }
-    private func releaseAdmission() { admission.lock(); admitted = false; admission.unlock() }
+    private func releaseAdmission() {
+        admission.lock()
+        let next = pendingFrame
+        pendingFrame = nil
+        admitted = next != nil
+        admission.unlock()
+        if let next { dispatch(next) }
+    }
+
+    private func discardPendingFrame() {
+        admission.lock()
+        frameGeneration &+= 1
+        pendingFrame = nil
+        admission.unlock()
+    }
     private func finish(_ output: (ScanObservation, UIImage?, Double, SceneFingerprint), ticket: ScanTicket) {
         guard active, let core=core,core.accepts(ticket) else { busy=false;releaseAdmission();return }
         let now=ProcessInfo.processInfo.systemUptime*1000
@@ -224,10 +234,11 @@ public class ImageDetector: NSObject {
                                             thermalAllowed:ProcessInfo.processInfo.thermalState == .nominal || ProcessInfo.processInfo.thermalState == .fair,newerFrameReady:newer),
            core.reserveRetry(request) {
             let diagnoseInference = inferenceDiagnosticsEnabled
+            let engine = self.engine, settings = core.settings
             if diagnoseInference { onDiagnostic?(["phase": "inferenceStart", "frameID": ticket.frame, "stage": "refinement"]) }
             Task.detached { [self] in
                 let start=now
-                let refined=try? await engine.refine(image,observation:output.0,region:request.box)
+                let refined=try? await engine.refine(image,observation:output.0,region:request.box,settings:settings)
                 let ended=ProcessInfo.processInfo.systemUptime*1000
                 await MainActor.run {
                     if diagnoseInference { self.onDiagnostic?(["phase": "inferenceEnd", "frameID": ticket.frame, "stage": "refinement", "success": refined != nil]) }
@@ -250,20 +261,30 @@ public class ImageDetector: NSObject {
         let event = core.consume(observation, ticket: ticket, nowMs: now, actualIntervalMs: interval, scene:output.3)
         trace(observation,image:output.1,ticket:ticket,event:event,now:now)
         status(core.processingLimited ?? "scanning")
-        if onDiagnostic != nil {
+        if onDiagnostic != nil || onPairDiagnostic != nil {
             var metrics = diagnosticSnapshot
             metrics.merge(engine.performanceMetrics) { _, new in new }
             metrics.merge(observation.layoutMetrics) { _, new in new }
             metrics.merge(["phase": "frame", "frameID": ticket.frame, "latencyMs": now-ticket.capturedMs,
                 "inferenceMs": output.2, "windowMs": core.effectiveWindowMs, "candidateCount": core.candidateCount,
                 "lineCount": observation.sourceLines.count, "confidenceMax": observation.candidates.map(\.confidence).max() ?? 0,
-                "localRetryMs": localRetryMs]) { _, new in new }
+                "localRetryMs": localRetryMs, "ocrEngine": activeConfiguration.ocrEngine.rawValue,
+                "barcodeEngine": activeConfiguration.barcodeEngine.rawValue]) { _, new in new }
+            if core.settings.pairsOrderAndNumber, let trace = onPairDiagnostic {
+                var detail = core.pairDiagnostics(observation)
+                detail["phase"] = "frame"
+                detail["frameID"] = ticket.frame
+                detail["eventCreated"] = event != nil
+                detail["metrics"] = metrics
+                trace(detail)
+            }
             onDiagnostic?(metrics)
         }
         guard active, core.accepts(ticket), let event = event else { return }
-        let result = ONNXEngine.result(event.candidates)
+        let result = DetectResult(event: event, providesTextConfidence: engine.providesTextConfidence, configuration: activeConfiguration)
         result.eventID = event.id.uuidString
         if activeConfiguration.includeROISnapshot { result.cropImage = output.1 }
+        let mixed = core.settings.pairsOrderAndNumber
         let preparedAt = ProcessInfo.processInfo.systemUptime * 1000
         let deliver: () -> Void = { [weak self] in
             self?.main { [weak self] in
@@ -274,6 +295,11 @@ public class ImageDetector: NSObject {
                 result.confirmationCount = event.hits; result.confirmationMethod = event.method
                 let callbackStart = ProcessInfo.processInfo.systemUptime * 1000
                 self.callback?(result)
+                if mixed {
+                    self.onPairDiagnostic?(["phase": "delivery", "frameID": ticket.frame, "generation": ticket.generation,
+                        "values": event.candidates.map(\.value), "frameToCallbackMs": callbackStart - ticket.capturedMs,
+                        "callbackMs": ProcessInfo.processInfo.systemUptime * 1000 - callbackStart])
+                }
                 self.onDiagnostic?(["phase": "delivery", "frameID": ticket.frame,
                     "prepareMs": callbackStart - preparedAt, "resultAgeMs": callbackStart - ticket.capturedMs,
                     "callbackMs": ProcessInfo.processInfo.systemUptime * 1000 - callbackStart])
@@ -292,30 +318,36 @@ public class ImageDetector: NSObject {
         return core?.isPending(id) == true
     }
     private func status(_ value: String) { if previousStatus != value { previousStatus = value; onStatus?(value) } }
-    private func suspend() { active = false; core?.invalidate(); status("paused") }
+    private func suspend() { active = false; discardPendingFrame(); core?.invalidate(); status("paused") }
     @objc public func start() { main {
         guard self.lastError == nil else { return }
         if self.stopped { self.core?.invalidate(resetDelivered: true, newSession: true); self.retryBudget.resetSession(); self.stopped = false }
         self.manualPause = false; self.active = ProcessInfo.processInfo.thermalState != .critical; self.status("scanning")
     } }
     @objc public func pause() { main { self.manualPause = true; self.suspend() } }
-    @objc public func retry() { main { guard self.lastError?.domain != "SmartScanner.UnsupportedEngine" else { return }; self.rebuild(); guard self.lastError == nil else { return }; self.failures = 0; self.start() } }
+    @objc public func retry() { main { self.rebuild(); guard self.lastError == nil else { return }; self.failures = 0; self.start() } }
     @objc public func resume() { start() }
     @objc public func stop() { main { self.stopped = true; self.suspend(); self.status("stopped") } }
-    @objc public func rescanCurrentTarget() { main { self.roiChanges += 1; self.core?.invalidate(resetDelivered: true) } }
-    public func reset(detecteOptions: DetecteOptions) { main {
-        self.detecteOptions = detecteOptions; self.rebuild(); self.engine.reset(detecteOptions: detecteOptions)
-    } }
+    @objc public func rescanCurrentTarget() { main { self.roiChanges += 1; self.discardPendingFrame(); self.core?.invalidate(resetDelivered: true, newSession: true) } }
     public func releaseResources() { stop(); engine.releaseResources() }
-    public func recognize(image: UIImage, completion: @escaping (DetectResult) -> ()) {
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
-            engine.recognize(image: image) { result in DispatchQueue.main.async { completion(result) } }
-        }
-    }
-}
 
-public extension DetecteEngineProtocol {
-    func releaseResources() {}
+    public static func recognize(image: UIImage, configuration: ScanConfiguration) async throws -> DetectResult? {
+        let configuration = configuration.copy() as! ScanConfiguration
+        let engine = FrameRecognizer(ocr: configuration.ocrEngine, barcode: configuration.barcodeEngine)
+        let settings = try configuration.snapshot(providesTextConfidence: engine.providesTextConfidence)
+        return try await Task.detached {
+            defer { engine.releaseResources() }
+            let format = UIGraphicsImageRendererFormat.default()
+            format.scale = image.scale
+            let normalized = UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: image.size))
+            }
+            guard let cg = normalized.cgImage else { throw NSError(domain: "SmartScanner.Frame", code: 2) }
+            let observation = try await engine.recognize(cg, options: configuration.options, settings: settings)
+            guard let event = try ScanCore.recognizeStill(observation, settings: settings) else { return nil }
+            return DetectResult(event: event, providesTextConfidence: engine.providesTextConfidence, configuration: configuration)
+        }.value
+    }
 }
 
 public struct DetecteOptions: OptionSet {
@@ -333,9 +365,6 @@ public struct DetecteOptions: OptionSet {
     
     /// 虚拟号+手机号
     public static let virtualPhone: DetecteOptions = [.virtualNumber, .phoneNumber]
-    
-    /// 隐私面单
-    public static let secretSheet: DetecteOptions = [.barcode, .privacyNumber, .phoneNumber]
     
     /// 识别条码与二维码
     public static let allcode: DetecteOptions = [.qrcode, .barcode]

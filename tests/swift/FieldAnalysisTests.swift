@@ -9,6 +9,108 @@ final class FieldAnalysisTests: XCTestCase {
     }
     func core()->ScanCore { var s=ScanSettings();s.kinds=[.phone,.virtual];s.highConfidence=1;return try! ScanCore(settings:s) }
     func frame(_ c:ScanCore,_ n:Int,_ o:ScanObservation)->ScanEvent? { let t=Double(n)*200;return c.consume(o,ticket:c.ticket(capturedMs:t),nowMs:t+40) }
+    func testLivePrivacyLocalExtractionAndDenseMasks() throws {
+        var settings = ScanSettings()
+        settings.kinds = [.phone, .privacy]
+        for (samples, expected) in [
+            (["张** 138****8000","姓名：赵** 电话：138****8000","138****8000（备用）"], "138****8000"),
+            (["水水冰水水水水8000","水水米水米水水8000","水水冰水米水水8000"], "1******8000"),
+            (["138水水米水8000","138****8000","138水水冰水水8000"], "138****8000")
+        ] {
+            let c = try ScanCore(settings: settings)
+            for (i, raw) in samples.enumerated() {
+                let t = Double(i * 200), ticket = c.ticket(capturedMs: t), o = parse(raw)
+                c.observeRisks(o, ticket: ticket, nowMs: t+10)
+                let event = c.consume(o, ticket: ticket, nowMs: t+20)
+                if i < 2 { XCTAssertNil(event, raw); continue }
+                let result = try XCTUnwrap(event, raw)
+                XCTAssertEqual(result.hits, 3)
+                XCTAssertEqual(c.deliver(result.id)?.candidates.first?.value, expected)
+            }
+        }
+    }
+
+    func testNextLabelAfterPrefixlessRecoveredMask() throws {
+        var settings = ScanSettings()
+        settings.kinds = [.phone, .privacy]
+        let c = try ScanCore(settings: settings)
+        let weak = parse("水水米水米水水8000")
+        XCTAssertNil(frame(c, 0, weak))
+        XCTAssertNil(frame(c, 1, weak))
+        let pending = try XCTUnwrap(frame(c, 2, weak))
+        XCTAssertEqual(c.deliver(pending.id)?.candidates.first?.kind, .privacy)
+        XCTAssertEqual(frame(c, 3, parse("13912341234"))?.candidates.first?.kind, .phone)
+    }
+
+    func testUncertainMaskPreservesOnlyMatchingPrivacyVotes() throws {
+        var settings = ScanSettings()
+        settings.kinds = [.phone, .privacy]
+        settings.confirmations[.privacy] = 2
+        let good = parse("138****8000")
+        let c = try ScanCore(settings: settings)
+        XCTAssertNil(frame(c, 0, good))
+        XCTAssertNil(frame(c, 1, parse("138米水8000")))
+        XCTAssertEqual(frame(c, 2, good)?.hits, 2)
+        for bad in ["138米水8001", "138水水水水8001", "139水水水水8000", "138****800"] {
+            let switched = try ScanCore(settings: settings)
+            XCTAssertNil(frame(switched, 0, good))
+            XCTAssertNil(frame(switched, 1, parse(bad)))
+            XCTAssertNil(frame(switched, 2, good), bad)
+            XCTAssertEqual(frame(switched, 3, good)?.hits, 2, bad)
+        }
+    }
+
+    func testWeakPrivacyIsLiveOnlyAndCannotAuthorizeDialing() throws {
+        var settings = ScanSettings()
+        settings.kinds = [.phone, .privacy]
+        let weak = parse("138水水米水8000")
+        XCTAssertNil(try ScanCore.recognizeStill(weak, settings: settings))
+        let disabled = core(), live = try ScanCore(settings: settings)
+        for n in 0...3 { XCTAssertNil(frame(disabled, n, weak)) }
+        XCTAssertNil(frame(live, 0, weak))
+        for n in 1...4 { XCTAssertNil(frame(live, n, parse("13800138000"))) }
+        for raw in ["4444444", "水水水水水水800", "水水水水水水80001", "138斗米关大8000", "张** 8000",
+                    "水水字字水水水8000", "****1234室", "SF138****8000", "地址：水水水水水水8000", "138水水米水\n8000"] {
+            let c = try ScanCore(settings: settings)
+            for n in 0...3 { XCTAssertNil(frame(c, n, parse(raw)), raw) }
+        }
+        let phone = try ScanCore(settings: settings)
+        XCTAssertEqual(frame(phone, 0, parse("13844448000"))?.candidates.first?.kind, .phone)
+    }
+
+    func testPrivacyRecoversWithoutAuthorizingUnmaskedDigits() throws {
+        var settings = ScanSettings()
+        settings.kinds = [.phone, .privacy, .virtual]
+        let c = try ScanCore(settings: settings)
+        XCTAssertNil(frame(c, 0, parse("138斗米关大8000")))
+        let good = parse("138****8000")
+        XCTAssertNil(frame(c, 1, good))
+        XCTAssertNil(frame(c, 2, good))
+        let pending = try XCTUnwrap(frame(c, 3, good))
+        XCTAssertEqual(c.deliver(pending.id)?.candidates.first?.kind, .privacy)
+        for n in 4...8 { XCTAssertNil(frame(c, n, parse("13800138000"))) }
+        for n in 9...13 { XCTAssertNil(frame(c, n, parse("13800138000转1234"))) }
+    }
+
+    func testMaskedTailRequiresFreshMatchingVotes() throws {
+        var settings = ScanSettings()
+        settings.kinds = [.phone, .privacy]
+        settings.confirmations[.privacy] = 2
+        let c = try ScanCore(settings: settings)
+        let incomplete = parse("*******800")
+        let good = parse("*******8000")
+        XCTAssertNil(frame(c, 0, incomplete))
+        XCTAssertNil(frame(c, 1, good))
+        XCTAssertNil(frame(c, 2, parse("*******8001")))
+        XCTAssertNil(frame(c, 3, good))
+        let pending = try XCTUnwrap(frame(c, 4, good))
+        XCTAssertNil(frame(c, 5, incomplete))
+        XCTAssertNil(c.deliver(pending.id))
+        XCTAssertNil(frame(c, 6, good))
+        let confirmed = try XCTUnwrap(frame(c, 7, good))
+        XCTAssertEqual(c.deliver(confirmed.id)?.hits, 2)
+    }
+
     func testSharedFieldFixtures() throws {
         let root=URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent()
         let rows=try JSONSerialization.jsonObject(with:Data(contentsOf:root.appendingPathComponent("Fixtures/fields.json"))) as! [[String:Any]]

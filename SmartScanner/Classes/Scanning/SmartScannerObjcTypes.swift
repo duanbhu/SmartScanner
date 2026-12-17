@@ -16,6 +16,6 @@ public final class SmartScannerObjcDetectOptions: NSObject {
     public static func privacyNumber() -> Int { DetecteOptions.privacyNumber.rawValue }
     public static func virtualNumber() -> Int { DetecteOptions.virtualNumber.rawValue }
     public static func virtualPhone() -> Int { DetecteOptions.virtualPhone.rawValue }
-    public static func secretSheet() -> Int { DetecteOptions.secretSheet.rawValue }
+    public static func secretSheet() -> Int { DetecteOptions([.barcode, .privacyNumber, .phoneNumber]).rawValue }
     public static func allcode() -> Int { DetecteOptions.allcode.rawValue }
 }

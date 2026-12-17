@@ -55,9 +55,16 @@ final class SingleLinePriorityTests: XCTestCase {
  }
  func testPrivacyOutputAndWeakDigitEvidence() throws {
   let b=CGRect(x:20,y:20,width:240,height:30)
-  let o=NumberParser.extract([ScanLine("1^_^1234",confidence:0.99,box:b)])
   var s=ScanSettings();s.kinds=[.privacy];let c=try ScanCore(settings:s)
-  for n in 0..<3 { let t=Double(n*200);let e=c.consume(o,ticket:c.ticket(capturedMs:t),nowMs:t+30);if n==2{XCTAssertEqual(e?.candidates.first?.value,"1*1234")}else{XCTAssertNil(e)} }
+  for (n, text) in ["1^_^1234", "*******1234", "934*米*1234"].enumerated() {
+   let o=NumberParser.extract([ScanLine(text,confidence:0.99,box:b)])
+   let t=Double(n*200)
+   let event=c.consume(o,ticket:c.ticket(capturedMs:t),nowMs:t+30)
+   if n<2 { XCTAssertNil(event); continue }
+   let delivered=try XCTUnwrap(c.deliver(try XCTUnwrap(event).id))
+   XCTAssertEqual(delivered.hits,3)
+   XCTAssertEqual(delivered.candidates.first?.value,"1******1234")
+  }
   let weak=NumberParser.extract([ScanLine("13800138000",confidence:0.99,box:b,characterConfidences:[0.6]+Array(repeating:0.99,count:10))])
   XCTAssertFalse(weak.candidates[0].direct)
   XCTAssertGreaterThan(weak.candidates[0].confidence,0.9)

@@ -2,6 +2,9 @@ import Foundation
 import CoreGraphics
 
 public enum ScanKind: String, Codable, CaseIterable { case phone, privacy, virtual, barcode, qrcode }
+extension ScanKind {
+    var isCode: Bool { self == .barcode || self == .qrcode }
+}
 public enum ScanMode: String, Codable { case continuous, singleShot }
 
 /// Immutable session snapshot. Time values use monotonic milliseconds.
@@ -22,21 +25,26 @@ public struct ScanSettings {
     public var lineBreaks = false
     public var phoneLineBreaks: Bool?
     public var extensionLineBreaks: Bool?
-    public var secretSheet = false
+    public var requiresOrderNumber = false
+    public var orderNumberPattern: String?
+    public var barcodeFormats: Set<String> = []
+    public var parallelRecognition = false
+    var pairsOrderAndNumber: Bool { requiresOrderNumber && kinds.contains { !$0.isCode } }
     public init() {}
-    public func hits(_ kind: ScanKind) -> Int { confirmations[kind] ?? minimumConfirmations }
+    public func hits(_ kind: ScanKind) -> Int { confirmations[kind] ?? (kind.isCode ? 1 : minimumConfirmations) }
     public func validate() throws {
         guard !kinds.isEmpty, (0...1).contains(highConfidence), (0...highConfidence).contains(minimumConfidence),
-              minimumConfirmations >= 2, confirmations.values.allSatisfy({ $0 >= 2 }),
+              minimumConfirmations >= 2, confirmations.allSatisfy({ $0.value >= ($0.key.isCode ? 1 : 2) }),
               [intervalMs, windowMs, maxWindowMs, maxFrameAgeMs, lostMs].allSatisfy({ $0.isFinite }),
               intervalMs > 0, windowMs > 0, maxWindowMs >= windowMs, maxFrameAgeMs > 0,
               lostMs >= 0, capacity > 0, eventCapacity > 0,
               kinds.allSatisfy({ Double(hits($0)-1) * intervalMs + 200 <= maxWindowMs }),
-              !(kinds.contains(.qrcode) && kinds.contains(where: { [.phone,.privacy,.virtual].contains($0) })),
-              !(kinds.contains(.barcode) && kinds.contains(where: { [.phone,.privacy,.virtual].contains($0) })) || secretSheet,
-              !secretSheet || (kinds.contains(.barcode) && !kinds.contains(.virtual)) else {
+              !requiresOrderNumber || (kinds.contains(.barcode) && !kinds.contains(.qrcode)),
+              !kinds.contains(where: { $0.isCode }) || kinds.allSatisfy({ $0.isCode }) || pairsOrderAndNumber,
+              orderNumberPattern == nil || requiresOrderNumber else {
             throw NSError(domain: "SmartScanner.Configuration", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid or unreachable scanner configuration"])
         }
+        if let pattern = orderNumberPattern { _ = try NSRegularExpression(pattern: pattern) }
     }
 }
 
@@ -60,9 +68,10 @@ public struct ScanCandidate {
     public let confidence: Double
     public let direct: Bool
     public let box: CGRect
+    public let barcodeFormat: String?
     public var key: String { kind.rawValue + ":" + value }
-    public init(kind: ScanKind, value: String, confidence: Double, direct: Bool, box: CGRect = .zero) {
-        self.kind = kind; self.value = value; self.confidence = confidence; self.direct = direct; self.box = box
+    public init(kind: ScanKind, value: String, confidence: Double, direct: Bool, box: CGRect = .zero, barcodeFormat: String? = nil) {
+        self.kind = kind; self.value = value; self.confidence = confidence; self.direct = direct; self.box = box; self.barcodeFormat = barcodeFormat
     }
 }
 public struct ScanObservation {
@@ -118,6 +127,111 @@ public final class ScanCore {
     private struct Entry { var votes: [Vote]; var seen: Double; let fieldID: UUID?; var box: CGRect }
     private var pool: [String: Entry] = [:]
     private var pending: [UUID: ScanEvent] = [:]
+    private var orderNumber: String?
+    private var orderSeen = -Double.infinity
+    // Only a validated, simultaneous pair can anchor OCR-only votes. A missed
+    // barcode never refreshes the deadline or produces an event on its own.
+    private struct PairAnchor {
+        let number: ScanCandidate
+        let captured: Double
+        let scene: SceneFingerprint?
+        var supplemented = false
+        func matches(_ candidate: ScanCandidate) -> Bool {
+            let a = number.box, b = candidate.box
+            return number.key == candidate.key && !b.isEmpty &&
+                abs(a.midY-b.midY) <= max(a.height,b.height)*0.8 &&
+                abs(a.midX-b.midX) <= max(a.width,b.width)*0.35
+        }
+    }
+    private var pairAnchor: PairAnchor?
+
+    private func voteWithoutBarcode(_ o: ScanObservation, ticket: ScanTicket, now: Double) {
+        guard let anchor = pairAnchor, pending.isEmpty, orderNumber != nil,
+              !o.candidates.contains(where: { $0.kind.isCode }) else { return }
+        let eligible = o.candidates.filter { settings.kinds.contains($0.kind) }
+        guard !eligible.isEmpty else { return }
+        guard eligible.count == 1, let number = eligible.first, anchor.matches(number) else {
+            clearOrder()
+            return
+        }
+        guard number.confidence.isFinite, number.confidence >= settings.minimumConfidence,
+              var entry = pool[number.key], !entry.votes.isEmpty else { return }
+        if !o.fields.isEmpty {
+            guard o.fields.count == 1, let field = o.fields.first, field.risks.isEmpty,
+                  field.candidates.count == 1, field.candidates.first?.key == number.key else { return }
+            trackFields(o, nowMs: now)
+            guard let active = activeField, active.1 == entry.fieldID,
+                  fieldTracker.canConfirm(active.1, field: field),
+                  fieldTracker.allows(active.1, revision: active.2), pool[number.key] != nil else { return }
+        } else if entry.fieldID != nil { return }
+        entry.votes = Array(entry.votes.suffix(settings.hits(number.kind)-1))
+        entry.votes.append(Vote(frame: ticket.frame, time: ticket.capturedMs))
+        entry.seen = now
+        pool[number.key] = entry
+        pairAnchor?.supplemented = true
+        decision = "numberVoteWithoutBarcode"
+    }
+
+    // Code votes belong to the payload, never to a particular OCR field or print position.
+    private var codeVotes: [Data: [Vote]] = [:]
+    private var previewContact: PairAnchor?
+    private var pairingReason = ""
+    private var matchingOrders = 0
+    private var lastVoteScene: SceneFingerprint?
+
+    private func rejection(_ c: ScanCandidate) -> String? {
+        guard settings.kinds.contains(c.kind) else { return "disabledKind" }
+        if c.value.isEmpty { return "empty" }
+        if c.kind.isCode {
+            if !settings.barcodeFormats.isEmpty && !settings.barcodeFormats.contains(c.barcodeFormat ?? "") { return "format" }
+            if let pattern = orderPattern {
+                let range = NSRange(c.value.startIndex..., in: c.value)
+                if pattern.firstMatch(in: c.value, range: range)?.range != range { return "pattern" }
+            }
+        }
+        return c.confidence.isFinite && c.confidence >= settings.minimumConfidence ? nil : "confidence"
+    }
+
+    private func voteCodes(_ codes: [ScanCandidate], ticket: ScanTicket, now: Double) {
+        let required = settings.hits(.barcode)
+        var seen = Set<Data>()
+        for code in codes {
+            let key = Data(code.value.utf8)
+            guard seen.insert(key).inserted else { continue }
+            if codeVotes[key] == nil, codeVotes.count >= settings.capacity,
+               let oldest = codeVotes.min(by: { ($0.value.last?.time ?? 0) < ($1.value.last?.time ?? 0) })?.key {
+                codeVotes.removeValue(forKey: oldest)
+            }
+            var votes = Array((codeVotes[key] ?? []).filter { now - $0.time <= effectiveWindowMs }.suffix(required - 1))
+            votes.append(Vote(frame: ticket.frame, time: ticket.capturedMs))
+            codeVotes[key] = votes
+        }
+    }
+
+    // Before the first pair only consecutive, clean observations at the same location count.
+    private func previewVote(_ o: ScanObservation, ticket: ScanTicket, now: Double, scene: SceneFingerprint?) {
+        guard (orderNumber != nil || codeVotes.isEmpty), pending.isEmpty, o.extensionBases.isEmpty,
+              !o.candidates.contains(where: { $0.kind.isCode }) else { return }
+        let numbers = o.candidates.filter { rejection($0) == nil }
+        guard numbers.count == 1, let number = numbers.first, !number.box.isEmpty else { return }
+        var owner: UUID?
+        if !o.fields.isEmpty {
+            guard o.fields.count == 1, let field = o.fields.first, field.risks.isEmpty,
+                  field.candidates.count == 1, field.candidates.first?.key == number.key else { return }
+            trackFields(o, nowMs: now)
+            guard let active = activeField, fieldTracker.canConfirm(active.1, field: field),
+                  fieldTracker.allows(active.1, revision: active.2) else { return }
+            owner = active.1
+        }
+        var votes = pool[number.key].flatMap { $0.fieldID == owner ? $0.votes : nil } ?? []
+        votes = Array(votes.suffix(settings.hits(number.kind)-1))
+        votes.append(Vote(frame: ticket.frame, time: ticket.capturedMs))
+        pool[number.key] = Entry(votes: votes, seen: now, fieldID: owner, box: number.box)
+        previewContact = PairAnchor(number: number, captured: ticket.capturedMs, scene: scene)
+        pairingReason = "contactFirst"
+    }
+
+    private var orderPattern: NSRegularExpression?
     private var deliveredKey: String?
     private var observedKey: String?
     private var decision = "scanning"
@@ -146,6 +260,9 @@ public final class ScanCore {
         metrics["confirmationMs"]=confirmationMs
         let reason:Int
         switch decision {
+        case "waitingForOrderNumber": reason=12
+        case "numberVoteWithoutBarcode": reason=13
+        case "waitingForContactNumber": reason=14
         case "multipleTargets": reason=8
         case "waitingForConfirmations": reason=10
         case "fieldIncomplete", "recovering":
@@ -157,26 +274,60 @@ public final class ScanCore {
         metrics["decisionReasonCode"]=reason
         return metrics
     }
+    // Explicit opt-in only. Never merge decoded values into performanceMetrics.
+    func pairDiagnostics(_ input: ScanObservation) -> [String: Any] {
+        let o = NumberParser.recoveringPrivacy(input, kinds: settings.kinds)
+        let contacts = o.candidates.filter { !$0.kind.isCode && rejection($0) == nil }
+        let rows = o.candidates.map { c -> [String: Any] in
+            let votes = c.kind.isCode ? codeVotes[Data(c.value.utf8)] : pool[c.key]?.votes
+            let bounds = [c.box.minX, c.box.minY, c.box.width, c.box.height]
+            var row: [String: Any] = ["kind": c.kind.rawValue, "value": c.value, "format": c.barcodeFormat ?? "",
+                "box": bounds.allSatisfy(\.isFinite) ? bounds : [], "confidence": c.confidence.isFinite ? c.confidence : -1,
+                "filter": rejection(c) ?? "eligible", "votes": votes?.count ?? 0, "required": settings.hits(c.kind),
+                "voted": votes?.last?.frame == lastFrame, "direct": c.direct]
+            if c.kind.isCode {
+                row["matches"] = contacts.filter { Self.plausiblePair(code: c.box, number: $0.box) }.map(\.value)
+            }
+            return row
+        }
+        return ["candidates": rows, "pairing": pairingReason.isEmpty ? decision : pairingReason,
+                "matchingOrders": matchingOrders, "decision": decision, "order": orderNumber ?? "",
+                "generation": generation, "pending": pending.count, "windowMs": effectiveWindowMs]
+    }
+
     var diagnosticState: [String:Any] {
         ["status":processingLimited ?? "scanning", "decision":decision, "deliveredKey":deliveredKey ?? "", "observedKey":observedKey ?? "", "activeField":activeField?.1.uuidString ?? "", "votes":pool.mapValues { $0.votes.count }, "pending":pending.count, "fields":fieldTracker.diagnosticRecords]
     }
-    public init(settings: ScanSettings) throws { try settings.validate(); self.settings = settings }
+    public init(settings: ScanSettings) throws { try settings.validate(); self.settings = settings; orderPattern = try settings.orderNumberPattern.map { try NSRegularExpression(pattern: "\\A(?:\($0))\\z") } }
     public func ticket(capturedMs: Double) -> ScanTicket {
         nextFrame &+= 1
         return ScanTicket(session: session, generation: generation, frame: nextFrame, capturedMs: capturedMs)
     }
     public func accepts(_ ticket: ScanTicket) -> Bool { ticket.session == session && ticket.generation == generation && !completed }
     public func invalidate(resetDelivered: Bool = false, newSession: Bool = false) {
-        generation &+= 1; pool.removeAll(); pending.removeAll(); hintFrames.removeAll(); hintSeen.removeAll()
+        generation &+= 1; orderNumber = nil; pool.removeAll(); pending.removeAll(); hintFrames.removeAll(); hintSeen.removeAll()
+        pairAnchor = nil; previewContact = nil; codeVotes.removeAll(); lastVoteScene = nil
         latencies.removeAll(); gaps.removeAll(); lastCapture = nil; lastFrame = 0; observedKey = nil
         lostStart = nil; lostFrames = 0; processingLimited = nil; decision="scanning"
         if resetDelivered { deliveredKey = nil; completed = false; referenceScene = nil }
         if newSession { session = UUID(); fieldTracker.reset(); activeField = nil; referenceScene = nil }
     }
     public func reset(settings: ScanSettings) throws {
-        try settings.validate(); self.settings = settings; invalidate(resetDelivered: true); fieldTracker.reset(); activeField = nil
+        try settings.validate(); self.settings = settings; orderPattern = try settings.orderNumberPattern.map { try NSRegularExpression(pattern: "\\A(?:\($0))\\z") }; invalidate(resetDelivered: true); fieldTracker.reset(); activeField = nil
+    }
+    private func clearOrder() {
+        pairAnchor = nil; previewContact = nil; codeVotes.removeAll(); lastVoteScene = nil
+        orderNumber = nil
+        pool.removeAll()
+        pending.removeAll()
+        fieldTracker.reset()
+        activeField = nil
+        hintFrames.removeAll()
+        hintSeen.removeAll()
     }
     public func cleanup(nowMs: Double) {
+        if !codeVotes.isEmpty { codeVotes = codeVotes.filter { nowMs - ($0.value.last?.time ?? 0) <= settings.maxWindowMs } }
+        if orderNumber != nil && nowMs-orderSeen > settings.maxWindowMs { clearOrder() }
         for key in Array(pool.keys) {
             pool[key]?.votes.removeAll { nowMs-$0.time > settings.maxWindowMs }
             if pool[key]?.votes.isEmpty == true { pool.removeValue(forKey: key) }
@@ -192,6 +343,7 @@ public final class ScanCore {
         // A committed target is a stable reference, unlike each moving OCR observation.
         if let scene=event.sourceScene { referenceScene=scene }
         deliveredKey = Self.key(event.candidates)
+        codeVotes.removeAll()
         for c in event.candidates { pool.removeValue(forKey:c.key) }
         if let id=event.fieldID { fieldTracker.didDeliver(id) }
         decision="delivered"
@@ -199,13 +351,17 @@ public final class ScanCore {
         if settings.mode == .singleShot { completed = true; pending.removeAll() }
         return event
     }
-    private static func key(_ candidates: [ScanCandidate]) -> String { candidates.map(\.key).sorted().joined(separator: "|") }
+    private static func key(_ candidates: [ScanCandidate]) -> String { candidates.map(\.key).sorted().map { "\($0.utf8.count):\($0)" }.joined() }
     private func p95(_ values: [Double]) -> Double {
         guard !values.isEmpty else { return 0 }; return values.sorted()[min(values.count-1, Int(ceil(Double(values.count)*0.95))-1)]
     }
     /// Risks may arrive before a local re-recognition. This stage never casts a vote.
     public func observeRisks(_ o:ScanObservation, ticket:ScanTicket, nowMs:Double) {
         guard accepts(ticket),nowMs>=ticket.capturedMs,nowMs-ticket.capturedMs<=settings.maxFrameAgeMs,!o.fields.isEmpty else { return }
+        trackFields(NumberParser.recoveringPrivacy(o, kinds: settings.kinds), nowMs: nowMs)
+    }
+    private func trackFields(_ o: ScanObservation, nowMs: Double) {
+        guard !o.fields.isEmpty else { return }
         let pinned=Set(pending.values.compactMap(\.fieldID))
         let voting=Set(pool.values.filter { $0.votes.contains { nowMs-$0.time<=settings.maxWindowMs } }.compactMap(\.fieldID))
         let selection=fieldTracker.observe(o,kinds:settings.kinds,now:nowMs,protected:pinned,voting:voting)
@@ -225,14 +381,32 @@ public final class ScanCore {
     public func consume(_ observation: ScanObservation, ticket: ScanTicket, nowMs: Double, actualIntervalMs: Double? = nil, scene: SceneFingerprint) -> ScanEvent? {
         consumeFrame(observation,ticket:ticket,nowMs:nowMs,actualIntervalMs:actualIntervalMs,scene:scene)
     }
-    private func consumeFrame(_ input: ScanObservation, ticket: ScanTicket, nowMs: Double, actualIntervalMs: Double?, scene: SceneFingerprint?) -> ScanEvent? {
+    /// Use a fresh tracker per image. A still has no independent frames to vote on.
+    public static func recognizeStill(_ observation: ScanObservation, settings: ScanSettings) throws -> ScanEvent? {
+        let core = try ScanCore(settings: settings)
+        return core.consumeFrame(observation, ticket: core.ticket(capturedMs: 0), nowMs: 0,
+                                 actualIntervalMs: nil, scene: nil, still: true)
+    }
+
+    // Both boxes use OCR crop coordinates. A barcode above the crop can have negative y.
+    private static func plausiblePair(code: CGRect, number: CGRect) -> Bool {
+        guard !code.isEmpty, !number.isEmpty,
+              [code.minX, code.maxX, code.minY, code.maxY, number.minX, number.maxX,
+               number.minY, number.maxY].allSatisfy(\.isFinite) else { return false }
+        let overlap = min(code.maxX, number.maxX) - max(code.minX, number.minX)
+        let gap = max(code.minY - number.maxY, number.minY - code.maxY)
+        // Scale the distance limit with the printed fields, independent of camera resolution.
+        return overlap >= min(code.width, number.width) * 0.25 && gap <= max(code.width, number.width) * 2
+    }
+
+    private func consumeFrame(_ input: ScanObservation, ticket: ScanTicket, nowMs: Double, actualIntervalMs: Double?, scene: SceneFingerprint?, still: Bool = false) -> ScanEvent? {
         guard accepts(ticket), ticket.frame > lastFrame else { return nil }
         let confirmationStarted=ProcessInfo.processInfo.systemUptime
         defer { confirmationMs=(ProcessInfo.processInfo.systemUptime-confirmationStarted)*1000 }
         lastInputKinds=Set(input.candidates.map(\.kind))
         lastLayoutReason=Int(input.layoutMetrics["layoutReasonCode"] ?? 0)
         lastFrame = ticket.frame
-        decision="scanning"
+        decision="scanning"; pairingReason = ""; matchingOrders = 0
         let latency = nowMs-ticket.capturedMs
         guard latency >= 0 else { decision="invalidTimestamp";return nil }
         latencies.append(latency); latencies = Array(latencies.suffix(32))
@@ -245,39 +419,156 @@ public final class ScanCore {
         processingLimited = latency > settings.maxFrameAgeMs ? "frameTooOld" : (required > settings.maxWindowMs ? "windowInsufficient" : nil)
         cleanup(nowMs: nowMs)
         guard latency <= settings.maxFrameAgeMs else { decision="frameTooOld";return nil }
-        let observation=scene.map { input.withSceneChanged($0.differs(from:referenceScene)) } ?? input
+        let parsed = still ? input : NumberParser.recoveringPrivacy(input, kinds: settings.kinds)
+        let observation=scene.map { parsed.withSceneChanged($0.differs(from:referenceScene)) } ?? parsed
+        if parsed.candidates.count != input.candidates.count {
+            lastInputKinds.insert(.privacy)
+            lastLayoutReason = 0
+        }
         // Also works before the first delivery. Visible risks and motion never advance the anchor.
         if referenceScene == nil, !observation.fields.isEmpty || !observation.candidates.isEmpty { referenceScene=scene }
         // A real empty departure retires field identity even if no result was ever delivered.
         if observation.fields.isEmpty && observation.candidates.isEmpty && observation.sceneChanged {
             if lostStart == nil { lostStart=nowMs };lostFrames+=1
             if lostFrames>=3 && nowMs-(lostStart ?? nowMs)>=settings.lostMs {
-                deliveredKey=nil;observedKey=nil;pool.removeAll();pending.removeAll();fieldTracker.reset();activeField=nil
+                deliveredKey=nil;observedKey=nil;orderNumber=nil;pairAnchor=nil;pool.removeAll();pending.removeAll();fieldTracker.reset();activeField=nil
+                codeVotes.removeAll(); previewContact = nil; lastVoteScene = nil
                 referenceScene=nil
                 lostStart=nil;lostFrames=0
             }
         } else { lostStart=nil;lostFrames=0 }
-        observeRisks(observation,ticket:ticket,nowMs:nowMs)
-        var inputs=observation.candidates
+        let mixed = settings.pairsOrderAndNumber
+        let codeCandidates = observation.candidates.filter { c in
+            guard c.kind.isCode else { return false }
+            let reason = rejection(c)
+            return reason == nil || reason == "confidence"
+        }
+        var eligibleCodes = codeCandidates.filter { $0.confidence.isFinite && $0.confidence >= settings.minimumConfidence }
+        if mixed {
+            if input.sceneChanged || scene?.differs(from: lastVoteScene) == true {
+                clearOrder()
+                pairingReason = "sceneChanged"
+            }
+            let contacts = observation.candidates.filter { !$0.kind.isCode && rejection($0) == nil }
+            if let preview = previewContact {
+                let age = ticket.capturedMs - preview.captured
+                if age < 0 || age > min(1200, effectiveWindowMs) || contacts.count != 1 ||
+                    !preview.matches(contacts[0]) || !observation.extensionBases.isEmpty ||
+                    observation.fields.contains(where: { !$0.risks.isEmpty }) {
+                    clearOrder()
+                }
+            }
+            if let anchor = pairAnchor {
+                let age = ticket.capturedMs - anchor.captured
+                if age < 0 || age > min(1200, effectiveWindowMs) {
+                    if anchor.supplemented { clearOrder() } else { pairAnchor = nil }
+                }
+            }
+            if !eligibleCodes.isEmpty && !contacts.isEmpty {
+                let matches = eligibleCodes.filter { code in contacts.contains { Self.plausiblePair(code: code.box, number: $0.box) } }
+                matchingOrders = Set(matches.map { Data($0.value.utf8) }).count
+                let distinct = Set(eligibleCodes.map { Data($0.value.utf8) }).count
+                let unknown = eligibleCodes.contains { $0.box.isEmpty || ![$0.box.minX,$0.box.maxX,$0.box.minY,$0.box.maxY].allSatisfy(\.isFinite) }
+                if matchingOrders != 1 || (distinct > 1 && unknown) {
+                    pairingReason = unknown ? "unknownPosition" : (matchingOrders == 0 ? "noSpatialMatch" : "ambiguousOrders")
+                    clearOrder()
+                    processingLimited = "multipleTargets"; decision = "multipleTargets"
+                    return nil
+                }
+                if distinct > 1 { pairingReason = "uniqueSpatialMatch" }
+                eligibleCodes = matches
+            }
+            if !still && (pairAnchor == nil || !eligibleCodes.isEmpty) { lastVoteScene = scene }
+        }
+        let targets = settings.requiresOrderNumber && !mixed ? codeCandidates : eligibleCodes
+        if let first = targets.first, targets.dropFirst().contains(where: { !$0.value.utf8.elementsEqual(first.value.utf8) }) {
+            // Multiple codes without a contact can only establish code votes.
+            if mixed {
+                if orderNumber != nil || !pool.isEmpty || !pending.isEmpty {
+                    clearOrder()
+                }
+                if !still { voteCodes(eligibleCodes, ticket: ticket, now: nowMs); lastVoteScene = scene }
+                pairingReason = "noContactToDisambiguate"
+            } else if settings.requiresOrderNumber { clearOrder() } else { pending.removeAll() }
+            processingLimited = "multipleTargets"; decision = "multipleTargets"
+            return nil
+        }
+        if settings.requiresOrderNumber {
+            guard let code = eligibleCodes.first else {
+                processingLimited = "waitingForOrderNumber"
+                decision = "waitingForOrderNumber"
+                if mixed && !still && codeCandidates.isEmpty {
+                    if pairAnchor != nil { voteWithoutBarcode(observation, ticket: ticket, now: nowMs) }
+                    else { previewVote(observation, ticket: ticket, now: nowMs, scene: scene) }
+                }
+                return nil
+            }
+            if let old = orderNumber, !code.value.utf8.elementsEqual(old.utf8) {
+                clearOrder()
+                pairingReason = "orderChanged"
+            }
+            if mixed && !still {
+                voteCodes(eligibleCodes, ticket: ticket, now: nowMs)
+                lastVoteScene = scene
+            }
+            orderNumber = code.value
+            orderSeen = ticket.capturedMs
+            previewContact = nil
+        }
+        if still {
+            // An album image has no user-selected viewfinder to disambiguate two contacts.
+            let completeFields = observation.fields.filter { field in
+                field.risks.isEmpty && field.candidates.contains { settings.kinds.contains($0.kind) }
+            }
+            guard completeFields.count <= 1 else { return nil }
+        }
+        trackFields(observation, nowMs: nowMs)
+        var inputs = observation.candidates
         if !observation.fields.isEmpty {
             guard let chosen=activeField else { processingLimited="multipleTargets";decision="multipleTargets";return nil }
             guard fieldTracker.canConfirm(chosen.1,field:chosen.0) else { processingLimited="fieldIncomplete";decision="fieldIncomplete";return nil }
             let eligible=chosen.0.candidates.filter { settings.kinds.contains($0.kind) && $0.confidence.isFinite && $0.confidence>=settings.minimumConfidence }
             if !eligible.isEmpty { fieldTracker.confirmClean(chosen.1,field:chosen.0,frame:ticket.frame,now:nowMs,required:eligible.map { settings.hits($0.kind) }.max() ?? settings.minimumConfirmations,window:effectiveWindowMs) }
-            inputs=chosen.0.candidates + observation.candidates.filter { $0.kind == .barcode || $0.kind == .qrcode }
+            inputs=chosen.0.candidates
         }
         var unique: [String: ScanCandidate] = [:]
-        for candidate in inputs where settings.kinds.contains(candidate.kind) && candidate.confidence.isFinite && candidate.confidence >= settings.minimumConfidence {
+        for candidate in inputs where !candidate.kind.isCode && settings.kinds.contains(candidate.kind) && candidate.confidence.isFinite && candidate.confidence >= settings.minimumConfidence {
             if unique[candidate.key] == nil || candidate.confidence > unique[candidate.key]!.confidence { unique[candidate.key] = candidate }
         }
         // Base phone and its complete extension belong to one target.
         let virtualBases = Set(unique.values.filter { $0.kind == .virtual }.map { String($0.value.prefix(11)) })
         unique = unique.filter { !($0.value.kind == .phone && virtualBases.contains($0.value.value)) }
-        let codes = unique.values.filter { $0.kind == .barcode || $0.kind == .qrcode }
-        let numbers = unique.values.filter { $0.kind != .barcode && $0.kind != .qrcode }
-        guard numbers.count <= 1, codes.count <= 1 else { pending.removeAll();processingLimited = "multipleTargets";decision="multipleTargets";return nil }
-        let candidates = settings.secretSheet ? Array(numbers)+Array(codes) : Array(unique.values)
-        if settings.secretSheet && (numbers.isEmpty || codes.isEmpty) { pool.removeAll(); return nil }
+        let numbers = unique.values
+        guard numbers.count <= 1 else { pending.removeAll();processingLimited = "multipleTargets";decision="multipleTargets";return nil }
+        var candidates = Array(numbers)
+        if settings.pairsOrderAndNumber {
+            guard let number = numbers.first else {
+                processingLimited = "waitingForContactNumber"
+                decision = "waitingForContactNumber"
+                return nil
+            }
+            guard let code = eligibleCodes.filter({ Self.plausiblePair(code: $0.box, number: number.box) })
+                .max(by: { $0.confidence < $1.confidence }) else {
+                clearOrder()
+                processingLimited = "multipleTargets"
+                decision = "multipleTargets"
+                return nil
+            }
+            if pairingReason.isEmpty { pairingReason = "paired" }
+            candidates.append(code)
+        } else if let code = eligibleCodes.max(by: {
+            if $0.confidence != $1.confidence { return $0.confidence < $1.confidence }
+            return $0.kind == .qrcode && $1.kind == .barcode
+        }) {
+            candidates.append(code)
+        }
+        if settings.pairsOrderAndNumber, !still, let number = numbers.first {
+            if let previous = pairAnchor, !previous.matches(number) {
+                pool.removeValue(forKey: previous.number.key)
+                pending.removeAll()
+            }
+            pairAnchor = PairAnchor(number: number, captured: ticket.capturedMs, scene: scene)
+        }
         if candidates.isEmpty { decision="noCandidate";return nil }
         let target = Self.key(candidates)
         if observedKey != target {
@@ -290,6 +581,9 @@ public final class ScanCore {
             if !observation.extensionBases.contains(phone.value) { hintFrames[phone.value] = clear+1; if clear+1 >= 3 { hintFrames.removeValue(forKey: phone.value) } }
             return nil
         }
+        if still {
+            return ScanEvent(id: UUID(), ticket: ticket, candidates: candidates, hits: 1, method: "singleImage")
+        }
         guard deliveredKey != target else { decision="duplicateTarget";return nil }
         guard !pending.values.contains(where: { Self.key($0.candidates) == target }) else { decision="pending";return nil }
         guard pending.count < settings.eventCapacity else { processingLimited = "backpressure";decision="backpressure";return nil }
@@ -298,6 +592,13 @@ public final class ScanCore {
         var ready = true
         for c in candidates {
             let n = settings.hits(c.kind)
+            if mixed && c.kind.isCode {
+                let votes = codeVotes[Data(c.value.utf8)]?.count ?? 0
+                ready = ready && votes >= n
+                count = min(count, votes)
+                allDirect = false
+                continue
+            }
             let owner=observation.fields.isEmpty ? nil : activeField?.1
             var entry = pool[c.key] ?? Entry(votes: [], seen: nowMs,fieldID:owner,box:c.box)
             let samePlace=entry.box.isEmpty || c.box.isEmpty || (abs(entry.box.midY-c.box.midY)<=max(entry.box.height,c.box.height)*0.8 && abs(entry.box.minX-c.box.minX)<=max(entry.box.width,c.box.width)*0.6)
@@ -308,7 +609,7 @@ public final class ScanCore {
             pool[c.key] = entry
             let window = min(settings.maxWindowMs, max(settings.windowMs, l + Double(n-1)*g + 200))
             let votes = entry.votes.filter { nowMs-$0.time <= window }.count
-            let direct = c.direct && c.kind != .privacy && c.confidence > settings.highConfidence && !settings.secretSheet && !fieldTracker.recovering(owner)
+            let direct = c.direct && c.kind != .privacy && c.confidence > settings.highConfidence && !fieldTracker.recovering(owner)
             ready = ready && (direct || votes >= n)
             count = min(count, votes); allDirect = allDirect && direct
         }

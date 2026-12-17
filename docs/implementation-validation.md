@@ -1,3 +1,5 @@
+> 本文记录拆仓前的方案和验证环境。当前工程目录及接入方式见 [仓库首页](../README.md) 和 [3.0 迁移说明](migration-v3.md)。
+
 # SmartScanner 2.0 实现与验证
 
 代码实现采用 iOS 15.1+ / Android API 26+、默认 PP-OCRv6 Tiny ONNX CPU 路径；两端另支持调用方选择可选 Google ML Kit。代码已有 Git 分支，未发布 CocoaPods / Maven，也没有经过生产准确率或长时真机验收。

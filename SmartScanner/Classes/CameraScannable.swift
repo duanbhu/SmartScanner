@@ -9,10 +9,6 @@
 import UIKit
 fileprivate var CameraCapturerContext: UInt8 = 0
 
-func makeSmartScannerDefaultDetector(options: DetecteOptions) -> ImageDetector {
-    return ImageDetector(options: options, engines: ONNXEngine(options: options))
-}
-
 public protocol CameraScannable {
     /// 预览  AVCaptureVideoPreviewLayer
     var preview: UIView { get }
@@ -71,12 +67,6 @@ extension CameraScanViewable {
         }
     }
     
-    /// 默认工厂使用 ONNX；调用方可实现 makeDetector 或提供 detector 选择 Google。
-    public func makeDetector() -> ImageDetector {
-        let options: DetecteOptions = []
-        return makeSmartScannerDefaultDetector(options: options)
-    }
-    
     /// 注入自定义识别器，未注入时保持默认引擎不变
     public func setDetector(_ detector: ImageDetector) {
         if let old = objc_getAssociatedObject(self, &CameraDetectorContext) as? ImageDetector, old !== detector { old.stop() }
@@ -88,9 +78,9 @@ extension CameraScanViewable {
     /// 配置获取识别结果
     /// - Parameter completion: 识别回调
     public func configRecognize(completion: @escaping ImageDetector.CompletionHandler) {
-        cameraCapturer?.outputSampleBuffer({ [weak self] buffer, regionRect in
-            self?.detector.recognize(sampleBuffer: buffer, regionRect: regionRect)
-        })
+        cameraCapturer?.outputRecognitionFrames { [weak self] buffer, textRegion, previewRegion in
+            self?.detector.recognize(sampleBuffer: buffer, regionRect: textRegion, previewRegion: previewRegion)
+        }
         bindResultPreparation(detector: detector)
         detector.completion(completion)
     }
@@ -103,13 +93,11 @@ extension CameraScanViewable {
             self.cameraCapturer?.takePhoto(completion: { image in if detector?.isResultPending(result) == true { result.picture = image }; done() }, onFailure: done)
         }
     }
-    public func configRecognize(detector: ImageDetectorUpgrade, completion: @escaping ImageDetectorUpgrade.CompletionHandler) {
-        configRecognize(detector: detector as ImageDetector, completion: completion)
-    }
     public func configRecognize(detector: ImageDetector, completion: @escaping ImageDetector.CompletionHandler) {
         setDetector(detector)
-        cameraCapturer?.outputSampleBuffer { [weak self] buffer, region in
-            guard self != nil else { return }; detector.recognize(sampleBuffer: buffer, regionRect: region)
+        cameraCapturer?.outputRecognitionFrames { [weak self] buffer, textRegion, previewRegion in
+            guard self != nil else { return }
+            detector.recognize(sampleBuffer: buffer, regionRect: textRegion, previewRegion: previewRegion)
         }
         bindResultPreparation(detector: detector)
         detector.completion(completion)

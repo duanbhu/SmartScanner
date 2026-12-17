@@ -19,9 +19,9 @@ import Foundation
 /// Weights: prefers `inference*.ort` in the model directory (see ``bundledOrtPath``), otherwise `inference.onnx`.
 struct ModelConfig {
     private static let modelBundle: Bundle = {
-        let owner = Bundle(for: ONNXEngine.self)
+        let owner = Bundle(for: ORTSessionManager.self)
         for base in [owner, Bundle.main] {
-            if let url = base.url(forResource: "SmartScanner", withExtension: "bundle"), let bundle = Bundle(url: url) { return bundle }
+            if let url = base.url(forResource: "SmartScannerModels", withExtension: "bundle"), let bundle = Bundle(url: url) { return bundle }
         }
         return owner
     }()

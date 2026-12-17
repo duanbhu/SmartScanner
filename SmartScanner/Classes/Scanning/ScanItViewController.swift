@@ -25,29 +25,12 @@ extension UIColor {
 
 @objc(SmartScannerScanItViewController)
 public class ScanItViewController: UIViewController, CameraScanViewable, CameraControlable, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-    public enum ItType {
-        case barcode // 条形码
-        case qrcode // 二维码
-        case allcode
-        case phone(options: DetecteOptions) // 手机号：仅限普通手机号、虚拟号， 扫描到哪个，就返回哪个
-    }
-    
-    /// 在页面加载前选择后端，默认 ONNX；Google 需要对应 subspec。
-    public var recognitionEngine: ScannerEngine = .onnx
-    public func makeDetector() -> ImageDetector { ImageDetector(options:[],engine:recognitionEngine) }
+    private let scanConfiguration: ScanConfiguration
+    private let isNeedAutoImage: Bool
+    private let onResult: (DetectResult) -> Void
+    public var onError: ((Error) -> Void)?
+    public func makeDetector() -> ImageDetector { ImageDetector(configuration: scanConfiguration) }
 
-    let itType: ItType
-    
-    /// 返回结果时，是否需要自动获取图片， 默认为 false
-    public var scanConfiguration: ScanConfiguration = { let c = ScanConfiguration(); c.mode = .singleShot; return c }()
-    var isNeedAutoImage = false
-    
-    /// 扫描结果回调
-    var callback: ((String, UIImage?) -> ())?
-    
-    /// 结构化识别结果回调，供桥接层使用
-    var detectResultCallback: ((DetectResult) -> Void)?
-    
     // MARK: - private lazy var UI
     private lazy var titleLabel: UILabel = {
         let label = UILabel()
@@ -79,10 +62,11 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
         return button
     }()
         
-    public init(itType: ItType, isNeedAutoImage: Bool = false, callback: ((String, UIImage?) -> Void)? = nil) {
-        self.itType = itType
+    public init(configuration: ScanConfiguration, isNeedAutoImage: Bool = false,
+                onResult: @escaping (DetectResult) -> Void) {
+        scanConfiguration = configuration.copy() as! ScanConfiguration
         self.isNeedAutoImage = isNeedAutoImage
-        self.callback = callback
+        self.onResult = onResult
         super.init(nibName: nil, bundle: nil)
     }
     
@@ -110,12 +94,8 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         
-        switch itType {
-        case .barcode, .qrcode, .allcode:
-            break
-        case .phone:
-            cameraCapturer?.setRegionRectInPreview(scanView.textScanArea(for: .nearLine))
-        }
+        let region = scanConfiguration.options.containsText ? scanView.textScanArea(for: .withinBox) : .zero
+        cameraCapturer?.setRegionRectInPreview(region)
     }
     
     // MARK: - make up
@@ -168,33 +148,35 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
             titleLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor)
         ])
         
-        switch itType {
-        case .barcode:
-            detector.reset(detecteOptions: .barcode)
-            titleLabel.text = "扫描条形码"
-        case .qrcode:
-            detector.reset(detecteOptions: .qrcode)
-            titleLabel.text = "扫描二维码"
-        case .allcode:
-            detector.reset(detecteOptions: [.barcode, .qrcode])
-            titleLabel.text = "扫描二维码/条形码"
-        case .phone(let options):
-            albumButton.isHidden = true
+        if scanConfiguration.options.containsText {
             configTextUI(topHeight: topHeight)
-            detector.reset(detecteOptions: options)
+        } else {
+            titleLabel.text = scanConfiguration.scenario == .orderNumber ? "扫描单号" : "扫描二维码与条形码"
         }
     }
     
     func configTextUI(topHeight: CGFloat) {
         titleLabel.text = "扫一扫"
-        scanView.notes(notes: "请将完整号码及分机号放入框内", position: .top(offset: topHeight + 26))
+        let mixed = scanConfiguration.options.contains(.barcode)
+        let promptTop = topHeight + (mixed ? 78 : 26)
+        scanView.notes(notes: mixed ? "请将号码放入框内，面单条码留在画面内" : "请将完整号码及分机号放入框内", position: .top(offset: promptTop))
             .visibleArea(notesOffset: 15, width: view.bounds.width - 44, height: 82)
             .flashingLine()
-            .backgroundMode(.maskClip(isFullScreen: false))
+            .backgroundMode(mixed ? .none : .maskClip(isFullScreen: false))
     }
     
     func bindViewModel() {
-        detector.setConfiguration(scanConfiguration)
+        detector.onStatus = { [weak self] status in
+            guard let self else { return }
+            if status == "waitingForOrderNumber" { titleLabel.text = "等待单号" }
+            if status == "waitingForContactNumber" { titleLabel.text = "等待号码" }
+            if status == "multipleTargets" { titleLabel.text = "请对准一张面单" }
+            if let error = detector.lastError {
+                titleLabel.text = error.localizedDescription
+                onError?(error)
+            }
+        }
+        if let error = detector.lastError { titleLabel.text = error.localizedDescription; onError?(error) }
         configRecognize { [weak self] ret in
             guard let self = self else { return }
             self.handle(ret: ret)
@@ -206,29 +188,11 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
     }
     
     func handle(ret: DetectResult) {
-        switch itType {
-        case .barcode:
-            if let barcode = ret.barcode {
-                finish(with: ret, content: barcode)
-            }
-        case .qrcode:
-            if let qrcode = ret.qrcode {
-                finish(with: ret, content: qrcode)
-            }
-        case .phone:
-            let phone = ret.virtualNumber ?? ret.phone ?? ret.privacyNumber ?? ""
-            if !phone.isEmpty {
-                finish(with: ret, content: phone)
-            }
-        case .allcode:
-            if let barcode = ret.barcode {
-                finish(with: ret, content: barcode)
-            } else if let qrcode = ret.qrcode {
-                finish(with: ret, content: qrcode)
-            }
-        }
+        SoundUtils.vibrate()
+        onResult(ret)
+        if scanConfiguration.mode == .singleShot { dismiss(animated: true) }
     }
-    
+
     // MARK: - Photo Album
     private func openPhotoAlbum() {
         stopScan()
@@ -247,9 +211,8 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
     public func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey : Any]) {
         picker.dismiss(animated: false, completion: nil)
         
-        guard let selectedImage = info[.originalImage] as? UIImage else { return }
+        guard let selectedImage = info[.originalImage] as? UIImage else { startScanning(); return }
         processSelectedImage(selectedImage)
-        startScanning()
     }
     
     public func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
@@ -257,11 +220,22 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
         startScanning()
     }
     
-    /// 选择账号后
     private func processSelectedImage(_ image: UIImage) {
-        detector.recognize(image: image) { [weak self] ret in
-            guard let self = self else { return }
-            self.handle(ret: ret)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                guard let result = try await ImageDetector.recognize(image: image, configuration: scanConfiguration) else {
+                    let alert = UIAlertController(title: "未识别到完整结果", message: "请选取只包含一个清晰目标的图片，或继续扫描。", preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "继续扫描", style: .default) { [weak self] _ in
+                        self?.startScanning()
+                    })
+                    present(alert, animated: true)
+                    return
+                }
+                handle(ret: result)
+                if scanConfiguration.mode == .singleShot { return }
+            } catch { onError?(error) }
+            startScanning()
         }
     }
     
@@ -278,23 +252,10 @@ public class ScanItViewController: UIViewController, CameraScanViewable, CameraC
         return self
     }
     
-    public static func show(at viewController: UIViewController?, itType: ItType, isNeedAutoImage: Bool = false, callback: ((String, UIImage?) -> Void)? = nil) {
-        let vc = ScanItViewController(itType: itType, isNeedAutoImage: isNeedAutoImage, callback: callback)
-        vc.show(at: viewController)
-    }
-}
-
-extension ScanItViewController {
-    private func finish(with result: DetectResult, content: String) {
-        dismiss(with: content, image: result.picture, result: result)
-    }
-    
-    private func dismiss(with barcode: String, image: UIImage? = nil, result: DetectResult? = nil) {
-        SoundUtils.vibrate()
-            self.callback?(barcode, image)
-            if let result = result {
-                self.detectResultCallback?(result)
-            }
-            if self.scanConfiguration.mode == .singleShot { self.dismiss(animated: true, completion: nil) }
+    @discardableResult
+    public static func show(at presenter: UIViewController?, configuration: ScanConfiguration,
+                            isNeedAutoImage: Bool = false, onResult: @escaping (DetectResult) -> Void) -> ScanItViewController {
+        let controller = ScanItViewController(configuration: configuration, isNeedAutoImage: isNeedAutoImage, onResult: onResult)
+        return controller.show(at: presenter)
     }
 }

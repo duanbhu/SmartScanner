@@ -414,7 +414,7 @@
       }
     ],
     "values": [
-      "1*1234"
+      "1******1234"
     ],
     "riskyFields": 0,
     "lineBreaks": true
@@ -433,9 +433,37 @@
       }
     ],
     "values": [
-      "*1234"
+      "1******1234"
     ],
     "riskyFields": 0,
+    "lineBreaks": true
+  },
+  {
+    "name": "short-privacy-mask",
+    "lines": [{"text": "138*1234", "box": [20, 20, 240, 20]}],
+    "values": ["138****1234"],
+    "riskyFields": 0,
+    "lineBreaks": true
+  },
+  {
+    "name": "two-digit-privacy-prefix",
+    "lines": [{"text": "13＊米＊1234", "box": [20, 20, 240, 20]}],
+    "values": ["13*****1234"],
+    "riskyFields": 0,
+    "lineBreaks": true
+  },
+  {
+    "name": "invalid-privacy-prefix",
+    "lines": [{"text": "934****1234", "box": [20, 20, 240, 20]}],
+    "values": ["1******1234"],
+    "riskyFields": 0,
+    "lineBreaks": true
+  },
+  {
+    "name": "incomplete-privacy-tail",
+    "lines": [{"text": "138****123", "box": [20, 20, 240, 20]}],
+    "values": [],
+    "riskyFields": 1,
     "lineBreaks": true
   },
   {

@@ -90,9 +90,11 @@ final class ScanCoreTests: XCTestCase {
         let low = try core(); _ = frame(low,0); low.cleanup(nowMs:7000); XCTAssertEqual(low.candidateCount,0)
     }
     func testSecretSheetRequiresCoObservationAndBothVotes() throws {
-        let c = try core { s in s.kinds = [.phone,.privacy,.barcode]; s.secretSheet = true }
-        let number = observation().candidates
-        let code = ScanCandidate(kind:.barcode,value:"TEST-LABEL",confidence:1,direct:false)
+        let c = try core { s in s.kinds = [.phone,.privacy,.barcode]; s.requiresOrderNumber = true }
+        let number = [ScanCandidate(kind: .phone, value: "13800138000", confidence: 0.9, direct: true,
+                                    box: CGRect(x: 20, y: 20, width: 120, height: 20))]
+        let code = ScanCandidate(kind: .barcode, value: "TEST-LABEL", confidence: 1, direct: false,
+                                 box: CGRect(x: 10, y: 80, width: 180, height: 50))
         XCTAssertNil(frame(c,0,ScanObservation(candidates:number)))
         XCTAssertNil(frame(c,200,ScanObservation(candidates:[code])))
         for i in 2...3 { XCTAssertNil(frame(c,Double(i)*200,ScanObservation(candidates:number+[code]))) }

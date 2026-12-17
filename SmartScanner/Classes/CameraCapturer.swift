@@ -74,6 +74,7 @@ public final class CameraCapturer: NSObject {
     
     /// 采集视频流的回调
     private var videoDataOutputSampleBufferBlock: OutputSampleBufferBlock?
+    private var recognitionFrameHandler: ((CMSampleBuffer, CGRect, CGRect) -> Void)?
         
     private var captureDevice: AVCaptureDevice? {
         let discoverySession = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera], mediaType: .video, position: .back)
@@ -97,10 +98,7 @@ public final class CameraCapturer: NSObject {
     /// 识别区域在获取图片上的位置,  默认为zero， 表示全屏
     private let frameStateLock = NSLock()
     private var storedRegionRect: CGRect = .zero
-    private var regionRectInImage: CGRect {
-        get { frameStateLock.lock(); defer { frameStateLock.unlock() }; return storedRegionRect }
-        set { frameStateLock.lock(); storedRegionRect = newValue; frameStateLock.unlock() }
-    }
+    private var storedPreviewRect: CGRect = .zero
     public var onRegionChange: (() -> Void)?
     
     /// 会话通知观察者，deinit 时统一释放
@@ -128,6 +126,7 @@ public final class CameraCapturer: NSObject {
         self.onError = onError
         self.videoDataOutputSampleBufferBlock = videoDataOutputSampleBufferBlock
         super.init()
+        setRegionRectInPreview(.zero)
                 
         guard let device = AVCaptureDevice.default(for: AVMediaType.video) else {
             onError?(.inputDevice)
@@ -319,7 +318,17 @@ public final class CameraCapturer: NSObject {
     /// 视频流采集回调
     /// - Parameter callback: 回调
     public func outputSampleBuffer(_ callback: OutputSampleBufferBlock?) {
+        frameStateLock.lock()
+        defer { frameStateLock.unlock() }
         self.videoDataOutputSampleBufferBlock = callback
+        recognitionFrameHandler = nil
+    }
+
+    func outputRecognitionFrames(_ callback: @escaping (CMSampleBuffer, CGRect, CGRect) -> Void) {
+        frameStateLock.lock()
+        defer { frameStateLock.unlock() }
+        recognitionFrameHandler = callback
+        videoDataOutputSampleBufferBlock = nil
     }
     
     public func onError(_ onError: ((CameraCapturerError) -> (Void))?) {
@@ -501,8 +510,13 @@ private extension CameraCapturer {
 extension CameraCapturer: AVCaptureVideoDataOutputSampleBufferDelegate {
     // 采集视频流
     public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard isDetecting else { return }
-        videoDataOutputSampleBufferBlock?(sampleBuffer, regionRectInImage)
+        frameStateLock.lock()
+        let (detecting, region, fullPreview) = (storedDetecting, storedRegionRect, storedPreviewRect)
+        let (recognize, output) = (recognitionFrameHandler, videoDataOutputSampleBufferBlock)
+        frameStateLock.unlock()
+        guard detecting else { return }
+        recognize?(sampleBuffer, region, fullPreview)
+        output?(sampleBuffer, region)
     }
 }
 
@@ -656,15 +670,16 @@ extension CameraCapturer {
     ///   - regionRectInPreview: 识别区域的布局坐标- 相对preview
     ///   - type: 类型
     public func setRegionRectInPreview(_ regionRectInPreview: CGRect, for type: RegionRectType = .normal) {
-        let previousRegion = regionRectInImage
-        defer { if regionRectInImage != previousRegion { onRegionChange?() } }
-        guard regionRectInPreview != .zero else {
-            regionRectInImage = .zero
-            return
-        }
-        guard preview.bounds.width > 0, preview.bounds.height > 0 else { return }
-        // aspectFill crops the overflowing axis; both legacy ROI selectors now use ONNX pixels.
-        regionRectInImage = PreviewGeometry.imageRect(region: regionRectInPreview, preview: preview.bounds.size, image: sessionPresetSize)
+        let size = preview.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        let fullPreview = PreviewGeometry.imageRect(region: CGRect(origin: .zero, size: size), preview: size, image: sessionPresetSize)
+        let textRegion = regionRectInPreview == .zero ? .zero : PreviewGeometry.imageRect(region: regionRectInPreview, preview: size, image: sessionPresetSize)
+        frameStateLock.lock()
+        let changed = textRegion != storedRegionRect || fullPreview != storedPreviewRect
+        storedRegionRect = textRegion
+        storedPreviewRect = fullPreview
+        frameStateLock.unlock()
+        if changed { onRegionChange?() }
     }
 }
 #endif

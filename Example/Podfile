@@ -2,8 +2,13 @@ source 'https://cdn.cocoapods.org/'
 platform :ios, '15.1'
 use_frameworks!
 target 'SmartScanner_Example' do
-  pod 'SmartScanner/ONNX', :path => '../'
-  pod 'SmartScanner/Google', :path => '../' if ENV['SMARTSCANNER_GOOGLE'] == '1'
+  pod 'SmartScanner/UI', :path => '../'
+  pod 'SmartScanner/VisionBarcode', :path => '../'
+  pod 'SmartScanner/MLKitBarcode', :path => '../'
+  pod 'SmartScanner/PPOCR', :path => '../' unless ENV['SMARTSCANNER_CODE_ONLY'] == '1'
+  if ENV['SMARTSCANNER_GOOGLE'] == '1'
+    pod 'SmartScanner/MLKitOCR', :path => '../'
+  end
   target 'SmartScanner_Tests' do
     # 宿主已静态链接 SDK，测试 target 仅继承搜索路径，避免 ML Kit 类重复加载。
     inherit! :search_paths

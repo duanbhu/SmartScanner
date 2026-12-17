@@ -18,18 +18,14 @@ public final class SmartScannerObjcScanSession: NSObject {
     private var detector: ImageDetector
     private var resultHandler: ((DetectResult) -> Void)?
 
-    public convenience init?(preview: UIView, detectOptions: Int) {
-        self.init(preview:preview, detectOptions:detectOptions, engine:.onnx)
-    }
-
-    public init?(preview: UIView, detectOptions: Int, engine: ScannerEngine) {
+    public init?(preview: UIView, configuration: ScanConfiguration) {
         guard let cameraCapturer = CameraCapturer(preview: preview) else {
             return nil
         }
 
         self.preview = preview
         self.cameraCapturer = cameraCapturer
-        self.detector = ImageDetector(options:DetecteOptions(rawValue:detectOptions), engine:engine)
+        self.detector = ImageDetector(configuration: configuration)
         super.init()
         bindRecognizer()
     }
@@ -44,11 +40,6 @@ public final class SmartScannerObjcScanSession: NSObject {
         self.detector.stop()
         self.detector = detector
         bindRecognizer()
-    }
-
-    @objc(setDetectOptionsRawValue:)
-    public func setDetectOptions(_ detectOptionsRawValue: Int) {
-        detector.reset(detecteOptions: DetecteOptions(rawValue: detectOptionsRawValue))
     }
 
     public func start() {
@@ -92,9 +83,9 @@ public final class SmartScannerObjcScanSession: NSObject {
 
     private func bindRecognizer() {
         cameraCapturer.onRegionChange = { [weak self] in self?.detector.rescanCurrentTarget() }
-        cameraCapturer.outputSampleBuffer { [weak self] buffer, regionRect in
+        cameraCapturer.outputRecognitionFrames { [weak self] buffer, textRegion, previewRegion in
             guard let self = self else { return }
-            self.detector.recognize(sampleBuffer: buffer, regionRect: regionRect)
+            self.detector.recognize(sampleBuffer: buffer, regionRect: textRegion, previewRegion: previewRegion)
         }
 
         detector.hasResultReceiver = { [weak self] in self?.resultHandler != nil }
