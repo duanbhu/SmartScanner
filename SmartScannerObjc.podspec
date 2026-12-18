@@ -7,7 +7,7 @@ Pod::Spec.new do |s|
   s.license = { :type => 'MIT', :file => 'LICENSE' }
   s.author = { 'duanbhu' => '310701836@qq.com' }
   s.source = { :git => 'https://github.com/duanbhu/SmartScanner.git', :tag => s.version.to_s }
-  s.ios.deployment_target = '15.1'
+  s.ios.deployment_target = '15.5'
   s.swift_version = '5.0'
   s.static_framework = true
 
@@ -61,14 +61,14 @@ Pod::Spec.new do |s|
   s.subspec 'MLKitOCR' do |ocr|
     ocr.dependency 'SmartScannerObjc/Session'
     ocr.source_files = 'SmartScanner/Classes/Scanning/MLKitTextBackend.swift'
-    ocr.dependency 'GoogleMLKit/TextRecognitionChinese', '6.0.0'
+    ocr.dependency 'GoogleMLKit/TextRecognitionChinese', '9.0.0'
     ocr.pod_target_xcconfig = { 'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => 'SMARTSCANNER_MLKIT_TEXT' }
   end
 
   s.subspec 'MLKitBarcode' do |code|
     code.dependency 'SmartScannerObjc/Session'
     code.source_files = 'SmartScanner/Classes/Scanning/MLKitCodeBackend.swift'
-    code.dependency 'GoogleMLKit/BarcodeScanning', '6.0.0'
+    code.dependency 'GoogleMLKit/BarcodeScanning', '9.0.0'
     code.pod_target_xcconfig = { 'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => 'SMARTSCANNER_MLKIT_CODE' }
   end
 end

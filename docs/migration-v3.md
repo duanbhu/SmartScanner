@@ -1,6 +1,8 @@
 # SmartScanner 3.0 · iOS 迁移
 
-iOS 15.1 及以上。ML Kit OCR 使用多帧确认，读取置信度前检查 `confidenceAvailable`。 按场景分别选择 OCR 和条码引擎。
+最低支持 iOS 15.5。ML Kit 条码与中文 OCR 固定使用 GoogleMLKit 9.0.0，要求 Xcode 16.0 及以上。
+
+ML Kit OCR 使用多帧确认，读取置信度前检查 `confidenceAvailable`。 按场景分别选择 OCR 和条码引擎。
 
 | 场景 | Swift | 业务回调 |
 | --- | --- | --- |
