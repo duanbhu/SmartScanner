@@ -109,11 +109,11 @@ final class FrameRecognizer {
         let ocr: ([ScanLine], Double)
         if settings.parallelRecognition && codes != nil && text != nil && ProcessInfo.processInfo.thermalState.rawValue <= ProcessInfo.ThermalState.fair.rawValue {
             async let decoded = decode(codeImage, options: options)
-            async let recognized = recognizeText(image)
+            async let recognized = recognizeText(image, settings: settings)
             (code, ocr) = try await (decoded, recognized)
         } else {
             code = try decode(codeImage, options: options)
-            ocr = try await recognizeText(image)
+            ocr = try await recognizeText(image, settings: settings)
         }
         let (found, decodeMs) = code
         let (lines, textMs) = ocr
@@ -135,9 +135,15 @@ final class FrameRecognizer {
         return (result, Self.now-started)
     }
 
-    private func recognizeText(_ image: CGImage) async throws -> ([ScanLine], Double) {
+    private func recognizeText(_ image: CGImage, settings: ScanSettings) async throws -> ([ScanLine], Double) {
         guard let text else { return ([], 0) }
         let started = Self.now
+        #if SMARTSCANNER_PPOCR
+        if let backend = text as? PPOCRTextBackend {
+            let result = try await backend.recognize(image, settings: settings)
+            return (result, Self.now-started)
+        }
+        #endif
         let result = try await text.recognize(image)
         return (result, Self.now-started)
     }

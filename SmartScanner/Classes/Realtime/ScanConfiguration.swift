@@ -36,7 +36,12 @@ public enum ScanScenario: Int {
     public var phoneConfirmations: NSNumber?
     public var privacyConfirmations: NSNumber?
     public var virtualConfirmations: NSNumber?
-    public var recognitionIntervalMs = 200.0
+    // 快速扫过运单时缩短采样间隔，切换场景时只保留调用方显式设置的值。
+    private var intervalOverrideMs: Double?
+    public var recognitionIntervalMs: Double {
+        get { intervalOverrideMs ?? (scenario == .orderNumber ? 80 : 200) }
+        set { intervalOverrideMs = newValue }
+    }
     public var candidateWindowMs = 2000.0
     public var maxCandidateWindowMs = 6000.0
     public var maxFrameAgeMs = 2000.0
@@ -54,7 +59,7 @@ public enum ScanScenario: Int {
         c.phoneLineBreaks=phoneLineBreaks; c.extensionLineBreaks=extensionLineBreaks
         c.mode = mode; c.highConfidenceThreshold = highConfidenceThreshold; c.minimumCandidateConfidence = minimumCandidateConfidence
         c.minimumConfirmations = minimumConfirmations; c.phoneConfirmations = phoneConfirmations; c.privacyConfirmations = privacyConfirmations; c.virtualConfirmations = virtualConfirmations
-        c.recognitionIntervalMs = recognitionIntervalMs; c.candidateWindowMs = candidateWindowMs; c.maxCandidateWindowMs = maxCandidateWindowMs; c.maxFrameAgeMs = maxFrameAgeMs
+        c.intervalOverrideMs = intervalOverrideMs; c.candidateWindowMs = candidateWindowMs; c.maxCandidateWindowMs = maxCandidateWindowMs; c.maxFrameAgeMs = maxFrameAgeMs
         c.targetLostResetMs = targetLostResetMs; c.candidateCapacity = candidateCapacity; c.eventCapacity = eventCapacity; c.supportsLineBreaks = supportsLineBreaks; c.includeROISnapshot = includeROISnapshot
         return c
     }
@@ -87,7 +92,9 @@ public enum ScanScenario: Int {
         s.lostMs = targetLostResetMs; s.capacity = candidateCapacity; s.eventCapacity = eventCapacity
         s.phoneLineBreaks=phoneLineBreaks?.boolValue; s.extensionLineBreaks=extensionLineBreaks?.boolValue
         s.lineBreaks = supportsLineBreaks; s.requiresOrderNumber = [.orderNumber, .orderAndContact, .orderAndContactWithOptionalVirtual].contains(scenario)
-        s.orderNumberPattern = orderNumberPattern; s.barcodeFormats = Set(barcodeFormats); s.parallelRecognition = parallelRecognition
+        // 纯单号默认排除货架短码，避免它们触发多码等待；业务正则可覆盖此规则。
+        s.orderNumberPattern = orderNumberPattern ?? (scenario == .orderNumber ? ".{6,}" : nil)
+        s.barcodeFormats = Set(barcodeFormats); s.parallelRecognition = parallelRecognition
         try s.validate()
         if options.containsText && !providesTextConfidence {
             s.minimumConfidence = 0

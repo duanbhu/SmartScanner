@@ -120,6 +120,11 @@ class OCREngine {
         self.recognitionEngine = try RecognitionEngine(sessionManager: sessionManager)
     }
 
+    // 复用当前识别会话，单行补读不重复执行文本检测。
+    func recognizeLine(_ crop: CGImage) async throws -> RecognitionEngineResult {
+        try await recognitionEngine.recognize(crop)
+    }
+
     func baselineRuntimeDefaults() -> ResolvedOCRRuntimeParams {
         ResolvedOCRRuntimeParams.fromModelConfig(detectionEngine.modelConfig)
     }

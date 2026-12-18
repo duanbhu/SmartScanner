@@ -4,6 +4,39 @@ import CoreMedia
 @testable import SmartScanner
 
 final class Tests: XCTestCase {
+    func testOrderNumberDefaultsAndOverrides() throws {
+        let config = ScanConfiguration()
+        config.scenario = .orderNumber
+        config.barcodeEngine = .mlkit
+        let copy = try XCTUnwrap(config.copy() as? ScanConfiguration)
+        let settings = try copy.snapshot(providesTextConfidence: true)
+        XCTAssertEqual(settings.intervalMs, 80)
+        func firstFrame(_ codes: [String]) throws -> String? {
+            let core = try ScanCore(settings: settings)
+            let input = ScanObservation(candidates: codes.map {
+                ScanCandidate(kind: .barcode, value: $0, confidence: 1, direct: false)
+            })
+            let event = core.consume(input, ticket: core.ticket(capturedMs: 0), nowMs: 50)
+            return event?.candidates.first?.value
+        }
+        XCTAssertNil(try firstFrame(["12345"]))
+        XCTAssertEqual(try firstFrame(["12345", "ABC123"]), "ABC123")
+        XCTAssertEqual(try firstFrame(["ABC123", "ABC123"]), "ABC123")
+        XCTAssertNil(try firstFrame(["ABC123", "ABC456"]))
+
+        copy.scenario = .orderAndContact
+        copy.ocrEngine = .mlkit
+        let mixed = try copy.snapshot(providesTextConfidence: false)
+        XCTAssertEqual(mixed.intervalMs, 200)
+        XCTAssertNil(mixed.orderNumberPattern)
+        config.recognitionIntervalMs = 150
+        config.orderNumberPattern = "SS[0-9]{3}"
+        let custom = try XCTUnwrap(config.copy() as? ScanConfiguration)
+        let overridden = try custom.snapshot(providesTextConfidence: true)
+        XCTAssertEqual(overridden.intervalMs, 150)
+        XCTAssertEqual(overridden.orderNumberPattern, config.orderNumberPattern)
+    }
+
     func testBundledONNXRecognizesThreeNumberKinds() async throws {
         let manager = ORTSessionManager()
         try await manager.loadModels()
@@ -184,6 +217,30 @@ final class Tests: XCTestCase {
             return ScanLine(r.text,confidence:Double(r.confidence),box:CGRect(x:xs.min()!,y:ys.min()!,width:xs.max()!-xs.min()!,height:ys.max()!-ys.min()!))
         }
         XCTAssertEqual(ScanImageAnalysis.analyze(lines,image:image.cgImage!,lineBreaks:true,phoneLineBreaks:nil,extensionLineBreaks:nil).candidates.map(\.value),["18379957195"],"OCR: \(output.results.map(\.text))")
+    }
+
+    func testClearSingleLineDoesNotRunRecovery() async throws {
+        let engine = FrameRecognizer(ocr: .ppocr, barcode: .disabled)
+        let config = ScanConfiguration()
+        config.scenario = .phoneOrVirtual
+        config.ocrEngine = .ppocr
+        config.phoneLineBreaks = true
+        config.extensionLineBreaks = true
+        let settings = try config.snapshot(providesTextConfidence: true)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        for text in ["13800138000", "13900139000转1234", "138****8000"] {
+            let image = UIGraphicsImageRenderer(size: CGSize(width: 1024, height: 160), format: format).image { ctx in
+                UIColor.white.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 1024, height: 160))
+                (text as NSString).draw(at: CGPoint(x: 24, y: 24), withAttributes: [.font: UIFont.systemFont(ofSize: 72)])
+            }
+            let o = try await engine.recognize(XCTUnwrap(image.cgImage), options: config.options, settings: settings)
+            XCTAssertNil(engine.performanceMetrics["lineRetryCount"])
+            XCTAssertNil(engine.performanceMetrics["alignedRows"])
+            let result = try ScanCore.recognizeStill(o, settings: settings)
+            XCTAssertEqual(result?.candidates.first?.value, text.contains("*") ? nil : text)
+        }
     }
 
     // Optional private development corpus, injected into the simulator app's Documents/replay.

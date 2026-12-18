@@ -229,7 +229,7 @@ public class ImageDetector: NSObject {
         retryBudget.recordRegular(output.2)
         core.observeRisks(output.0,ticket:ticket,nowMs:now)
         admission.lock();let newer=latestCaptured>ticket.capturedMs && latestCaptured-lastDispatch>=interval;admission.unlock()
-        if engine.supportsLocalRefinement,let request=core.retryRequest(),let image=output.1?.cgImage,
+        if engine.supportsLocalRefinement, engine.performanceMetrics["lineRetryCount"] == nil, let request=core.retryRequest(),let image=output.1?.cgImage,
            let deadline=retryBudget.deadline(captured:ticket.capturedMs,now:now,maxAge:activeConfiguration.maxFrameAgeMs,
                                             thermalAllowed:ProcessInfo.processInfo.thermalState == .nominal || ProcessInfo.processInfo.thermalState == .fair,newerFrameReady:newer),
            core.reserveRetry(request) {
