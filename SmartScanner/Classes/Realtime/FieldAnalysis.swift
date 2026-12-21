@@ -138,7 +138,7 @@ enum PhoneLayout {
                     number = String(text.prefix(11)) + "转" + prefix + b.text
                 } else {
                     // 短框的斜率噪声较大，用较长的上行投影。陡斜面单允许两行外接框相交。
-                    let steep = abs(slopes[i]) >= 0.30 && prefix.count >= 7 && dy > h && abs(gap) <= 0.40*h
+                    let steep = abs(slopes[i]) >= 0.30 && prefix.count >= 7 && dy > h && abs(gap) <= 0.70*h
                     guard (gap >= 0.45*h && gap <= 1.60*h) || steep else { continue }
                     if context.isEmpty {
                         guard a.box.minX > b.box.maxX + h, a.confidence >= 0.92 else { continue }
