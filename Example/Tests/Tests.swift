@@ -4,6 +4,25 @@ import CoreMedia
 @testable import SmartScanner
 
 final class Tests: XCTestCase {
+    func testPhoneOrVirtualIntervalAndConfirmations() throws {
+        let config = ScanConfiguration()
+        config.scenario = .phoneOrVirtual
+        for engine in [OcrEngine.ppocr, .mlkit] {
+            config.ocrEngine = engine
+            let settings = try config.snapshot(providesTextConfidence: engine == .ppocr)
+            XCTAssertEqual(settings.intervalMs, 80)
+            XCTAssertEqual(settings.hits(.phone), 3)
+            XCTAssertEqual(settings.hits(.virtual), 3)
+        }
+        let copy = try XCTUnwrap(config.copy() as? ScanConfiguration)
+        XCTAssertEqual(copy.recognitionIntervalMs, 80)
+        copy.scenario = .contact
+        XCTAssertEqual(copy.recognitionIntervalMs, 200)
+        copy.recognitionIntervalMs = 140
+        copy.scenario = .phoneOrVirtual
+        XCTAssertEqual(try copy.snapshot(providesTextConfidence: false).intervalMs, 140)
+    }
+
     func testOrderNumberDefaultsAndOverrides() throws {
         let config = ScanConfiguration()
         config.scenario = .orderNumber
@@ -245,6 +264,42 @@ final class Tests: XCTestCase {
 
     // Optional private development corpus, injected into the simulator app's Documents/replay.
     // Receipt images are intentionally excluded from the source repository.
+    // 本地样本通过测试环境注入，仓库和测试日志不保存面单或完整号码。
+    func testPhoneOrVirtualReplayWhenProvided() async throws {
+        guard let path = ProcessInfo.processInfo.environment["SMARTSCANNER_PHONE_MANIFEST"] else {
+            throw XCTSkip("No private phone corpus injected")
+        }
+        let rows = try JSONDecoder().decode([[String: String]].self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        let config = ScanConfiguration()
+        config.scenario = .phoneOrVirtual
+        config.ocrEngine = .ppocr
+        config.phoneLineBreaks = true
+        config.extensionLineBreaks = true
+        let settings = try config.snapshot(providesTextConfidence: true)
+        let engine = FrameRecognizer(ocr: .ppocr, barcode: .disabled)
+        for (index, row) in rows.enumerated() {
+            let image = try XCTUnwrap(UIImage(contentsOfFile: try XCTUnwrap(row["file"]))?.cgImage)
+            let observation = try await engine.recognize(image, options: config.options, settings: settings)
+            let core = try ScanCore(settings: settings)
+            var output: ScanEvent?
+            for frame in 0..<3 {
+                let time = Double(frame) * settings.intervalMs
+                let ticket = core.ticket(capturedMs: time)
+                core.observeRisks(observation, ticket: ticket, nowMs: time + 20)
+                if let event = core.consume(observation, ticket: ticket, nowMs: time + 40) {
+                    output = core.deliver(event.id)
+                    break
+                }
+            }
+            let value = output?.candidates.first?.value
+            let expected = try XCTUnwrap(row["expected"])
+            let method = output?.method ?? "none"
+            print("Phone replay \(index + 1) match=\(value == expected) method=\(method) retry=\(engine.performanceMetrics["lineRetryCount"] ?? 0)")
+            XCTAssertTrue(value == expected, "Unexpected number for sample \(index + 1)")
+            if row["confirm"] == "true" { XCTAssertEqual(method, "votes") }
+        }
+    }
+
     func testReceiptReplayWhenProvided() async throws {
         let root=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("replay")
         guard FileManager.default.fileExists(atPath:root.appendingPathComponent("manifest.json").path) else { throw XCTSkip("No private receipt corpus injected") }

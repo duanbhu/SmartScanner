@@ -79,6 +79,46 @@ final class PPOCRTextBackend: TextBackend {
     private func recover(_ image: CGImage, results: [OCRResult], lines: [ScanLine], settings: ScanSettings) async -> [ScanLine] {
         guard !lines.isEmpty, lines.count <= 32 else { return lines }
         let rows = zip(results, lines).map { Row($0, box: $1.box) }
+        if settings.phoneOrVirtual {
+            if let pair = PhoneLayout.wrap(lines, slopes: rows.map(\.slope), heights: rows.map(\.height),
+                                           phone: settings.phoneLineBreaks ?? settings.lineBreaks,
+                                           ext: settings.extensionLineBreaks ?? settings.lineBreaks) {
+                var retry: String?
+                if pair.duplicate || lines[pair.tail].confidence < 0.60 {
+                    let index = pair.duplicate ? pair.head : pair.tail
+                    if let read = await reread(image, polygon: results[index].polygon, stretch: true), read.confidence >= 0.90 {
+                        retry = read.text
+                    }
+                }
+                // 疑似分机尾数无法核实时，不能先返回三位分机。
+                guard let joined = pair.joined(lines, retry: retry) else {
+                    return lines.indices.filter { $0 != pair.head }.map { lines[$0] }
+                }
+                metrics["numberRecovered"] = 1
+                return joined
+            }
+            // 每帧最多补读一行。优先修复上方主行，完整行和掩码行不额外推理。
+            let numbers = rows.indices.compactMap { index -> (Int, PhoneLayout.NumberRow)? in
+                guard let number = PhoneLayout.NumberRow(lines[index].text) else { return nil }
+                return (index, number)
+            }.sorted {
+                if $0.1.backup != $1.1.backup { return !$0.1.backup }
+                return rows[$0.0].box.midY < rows[$1.0].box.midY
+            }
+            if let (index, number) = numbers.first {
+                let row = rows[index]
+                guard !number.complete,
+                      row.width / row.height < CGFloat(row.digits.count) * 0.55,
+                      let revised = await reread(image, polygon: row.result.polygon, stretch: true),
+                      revised.confidence >= 0.93,
+                      let result = PhoneLayout.NumberRow(revised.text), number.accepts(result) else { return lines }
+                var updated = lines
+                updated[index] = ScanLine(revised.text, confidence: Double(revised.confidence), box: row.box,
+                    characterConfidences: revised.characterConfidences, characterPositions: revised.characterPositions)
+                metrics["numberRecovered"] = 1
+                return updated
+            }
+        }
         let wide = rows.indices.filter { (9...15).contains(rows[$0].digits.count) && rows[$0].digits.first == "1" }
         if !wide.isEmpty {
             guard wide.count == 1, let index = wide.first, rows[index].compressed,

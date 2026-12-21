@@ -124,8 +124,37 @@ final class FrameRecognizer {
                           barcodeFormat: candidate.barcodeFormat)
         }
         observation = merging(observation, codes: positionedCodes)
+        if settings.phoneOrVirtual, providesTextConfidence,
+           text?.metrics["numberRecovered"] == 1 || observation.candidates.contains(where: {
+               $0.direct && $0.confidence > settings.highConfidence && Self.hasWeakEdges(image, box: $0.box)
+           }) {
+            observation.layoutMetrics["numberNeedsConfirmation"] = 1
+        }
         performanceMetrics = (text?.metrics ?? [:]).merging(["barcodeTotalMs": decodeMs, "barcodeCandidates": Double(found.count), "textTotalMs": textMs]) { _, new in new }
         return observation
+    }
+
+    // 模糊的数字也可能获得很高的识别分。检查号码行的水平明暗变化，只降为多帧确认。
+    private static func hasWeakEdges(_ image: CGImage, box: CGRect) -> Bool {
+        let region = box.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height)).integral
+        guard !region.isEmpty, let crop = image.cropping(to: region) else { return true }
+        let width = min(512, crop.width), height = min(48, crop.height)
+        guard width >= 8, height >= 4 else { return true }
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        return pixels.withUnsafeMutableBytes { buffer in
+            guard let ctx = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return true }
+            ctx.draw(crop, in: CGRect(x: 0, y: 0, width: width, height: height))
+            var edges = 0
+            for y in 0..<height {
+                for x in (width / 3)..<width {
+                    let i = y * width + x
+                    if abs(Int(buffer[i]) - Int(buffer[i-1])) >= 30 { edges += 1 }
+                }
+            }
+            return edges * 50 < (width - width / 3) * height
+        }
     }
 
     private func decode(_ image: CGImage, options: DetecteOptions) throws -> ([ScanCandidate], Double) {

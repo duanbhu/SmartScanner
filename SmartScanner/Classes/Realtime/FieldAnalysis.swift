@@ -29,6 +29,168 @@ public struct FieldRetry {
     public let box: CGRect
 }
 
+
+// 只比较同列相邻的独立号码行。已折行的字段沿用解析器的完整边界。
+enum PhoneLayout {
+    static func adjacent(_ a: CGRect, _ b: CGRect) -> Bool {
+        let h = max(a.height, b.height)
+        let gap = abs(a.midY - b.midY)
+        return h > 0 && min(a.height,b.height) >= h * 0.45 &&
+            gap >= min(a.height,b.height) * 0.55 && gap <= h * 1.9 &&
+            abs(a.minX - b.minX) <= h &&
+            min(a.maxX,b.maxX) - max(a.minX,b.minX) >= min(a.width,b.width) * 0.65
+    }
+
+    static func backup(_ text: String) -> Bool {
+        text.prefix(while: { !$0.isNumber }).contains("备用")
+    }
+
+    // 掩码行不能发起补读。只允许单个号码字段，分隔符右边的数字不能移入主号。
+    struct NumberRow {
+        let base: String
+        let suffix: String?
+        let backup: Bool
+        init?(_ text: String) {
+            let value = text.filter { !$0.isWhitespace }
+            guard let first = value.firstIndex(where: { $0.isNumber }),
+                  !value.contains(where: { "*＊×^•".contains($0) }) else { return nil }
+            let body = value[first...]
+            let digits = body.prefix(while: { $0.isNumber })
+            guard digits.first == "1", (8...15).contains(digits.count) else { return nil }
+            let tail = body.dropFirst(digits.count)
+            if tail.isEmpty {
+                base = String(digits.prefix(11))
+                suffix = digits.count > 11 ? String(digits.dropFirst(11)) : nil
+            } else {
+                let separator = tail.prefix(while: { !$0.isNumber })
+                let ext = tail.dropFirst(separator.count)
+                guard digits.count <= 11, ["转","专","分机","-","_",",","，",".","。"].contains(String(separator)),
+                      ext.count <= 4, ext.allSatisfy({ $0.isNumber }) else { return nil }
+                base = String(digits)
+                suffix = String(ext)
+            }
+            backup = PhoneLayout.backup(text)
+        }
+        var complete: Bool {
+            base.count == 11 && base.dropFirst().first.map { $0 >= "3" && $0 <= "9" } == true &&
+                (suffix.map { (3...4).contains($0.count) } ?? true)
+        }
+        func accepts(_ other: NumberRow) -> Bool {
+            guard !complete, other.complete, (suffix == nil) == (other.suffix == nil) else { return false }
+            func preserves(_ before: String, _ after: String) -> Bool {
+                var remaining = before[...]
+                for digit in after where remaining.first == digit { remaining.removeFirst() }
+                return remaining.isEmpty
+            }
+            return preserves(base, other.base) && preserves(suffix ?? "", other.suffix ?? "")
+        }
+    }
+
+    // 热敏小票行末折回左边缘。只使用相邻两段原始数字，不从地址中提取楼号。
+    struct Wrap {
+        let head: Int
+        let tail: Int
+        let number: String
+        let duplicate: Bool
+
+        func joined(_ lines: [ScanLine], retry: String? = nil) -> [ScanLine]? {
+            let a = lines[head], b = lines[tail]
+            if duplicate {
+                guard let retry, retry.replacingOccurrences(of: "传", with: "转") == String(number.dropLast()) else { return nil }
+            } else if b.confidence < 0.60 && retry != b.text { return nil }
+            var result = lines
+            result[head] = ScanLine(number, confidence: min(a.confidence, max(b.confidence, 0.60)), box: a.box.union(b.box))
+            result.remove(at: tail)
+            return result
+        }
+    }
+
+    static func wrap(_ lines: [ScanLine], slopes: [CGFloat], heights: [CGFloat],
+                     phone: Bool, ext: Bool) -> Wrap? {
+        guard phone || ext, (2...32).contains(lines.count), heights.count == lines.count, slopes.count == lines.count else { return nil }
+        var match: Wrap?
+        func validContext(_ s: String) -> Bool {
+            s.range(of: #"商品|数量|金额|单价|合计|订单|实付|[*＊×￥¥]"#, options: .regularExpression) == nil
+        }
+        for (i, a) in lines.enumerated() where a.confidence >= 0.82 && abs(slopes[i]) <= 0.60 {
+            let text = a.text.trimmingCharacters(in: .whitespaces)
+            let virtual = ext && text.range(of: #"^1[3-9][0-9]{9,10}转[0-9]{3}$"#, options: .regularExpression) != nil
+            let prefix = String(text.reversed().prefix(while: { $0.isASCII && $0.isNumber }).reversed())
+            let context = String(text.dropLast(prefix.count)).trimmingCharacters(in: .whitespaces)
+            guard virtual || (phone && prefix.range(of: #"^1[3-9][0-9]{1,7}$"#, options: .regularExpression) != nil &&
+                (context.isEmpty || (context.range(of: #"[\p{Han}]{2}$"#, options: .regularExpression) != nil && validContext(context)))) else { continue }
+            let h = heights[i]
+            for (j,b) in lines.enumerated() where i != j && b.text.count == (virtual ? 1 : 11-prefix.count) {
+                guard b.text.allSatisfy({ $0.isASCII && $0.isNumber }), b.confidence >= (virtual ? 0.35 : 0.85),
+                      heights[j] >= h * (virtual ? 0.35 : 0.55), heights[j] <= h * 1.55 else { continue }
+                guard !a.box.isEmpty, !b.box.isEmpty else { continue }
+                let dx = a.box.midX - b.box.midX
+                let dy = b.box.midY - a.box.midY
+                let gap = dy + slopes[i] * dx
+                let left = abs(b.box.minX - a.box.minX)
+                var number = prefix + b.text
+                var duplicate = false
+                if virtual {
+                    guard left < h * 0.65, gap >= h * 0.50, gap <= h * 1.45, b.box.width <= h else { continue }
+                    duplicate = text.count == 16
+                    if duplicate && b.confidence < 0.60 { continue }
+                    if duplicate && text[text.index(text.startIndex, offsetBy: 10)] != text[text.index(text.startIndex, offsetBy: 11)] { continue }
+                    number = String(text.prefix(11)) + "转" + prefix + b.text
+                } else {
+                    // 短框的斜率噪声较大，用较长的上行投影。陡斜面单允许两行外接框相交。
+                    let steep = abs(slopes[i]) >= 0.30 && prefix.count >= 7 && dy > h && abs(gap) <= 0.40*h
+                    guard (gap >= 0.45*h && gap <= 1.60*h) || steep else { continue }
+                    if context.isEmpty {
+                        guard a.box.minX > b.box.maxX + h, a.confidence >= 0.92 else { continue }
+                        let labels = lines.filter { abs($0.box.minX-b.box.minX) < h && $0.box.midY < b.box.midY &&
+                            b.box.midY - $0.box.midY < 1.8*h && $0.text.contains(where: { $0.isLetter }) }
+                        guard (steep || !labels.isEmpty), labels.allSatisfy({ validContext($0.text) }) else { continue }
+                    } else if left > h || a.box.width < b.box.width * 1.5 { continue }
+                }
+                // 价格、数量等并排列出的列不能作为折回的独立尾行。
+                guard !lines.indices.contains(where: { k in
+                    k != i && k != j && lines[k].box.minX > b.box.maxX &&
+                        abs(lines[k].box.midY - b.box.midY - slopes[i] * (lines[k].box.midX - b.box.midX)) < 0.45*h
+                }) else { continue }
+                guard match == nil else { return nil }
+                match = Wrap(head: i, tail: j, number: number, duplicate: duplicate)
+            }
+        }
+        return match
+    }
+
+    static func preferred(_ pairs: [(ScanField, UUID)], lines: [ScanLine]) -> [(ScanField, UUID)] {
+        let ordered = pairs.sorted { $0.0.anchor.midY < $1.0.anchor.midY }
+        guard let first = ordered.first else { return [] }
+        // 共用一行的上下两个折行号码仍按原有瞄准位置区分。
+        if ordered.contains(where: { $0.0.sharedStart != nil || $0.0.sharedEnd != nil }) { return pairs }
+        // 主行缺位有时不会产生 ScanField，不能让下方完整的备用号直接通过。
+        for line in lines {
+            guard line.box.midY < first.0.anchor.midY, adjacent(line.box, first.0.anchor),
+                  let number = NumberRow(line.text), !number.complete, !number.backup else { continue }
+            return []
+        }
+        guard ordered.count > 1, zip(ordered, ordered.dropFirst()).allSatisfy({
+            adjacent($0.0.anchor, $1.0.anchor)
+        }) else { return pairs }
+        func rank(_ field: ScanField) -> Int {
+            let backup = lines.contains { $0.box == field.anchor && self.backup($0.text) }
+            return (backup ? 2 : 0) + (field.candidates.contains { $0.kind == .virtual } ? 0 : 1)
+        }
+        // 上方残缺的号码保留给原有风险检查和局部补读，不能被完整备用号覆盖。
+        if rank(first.0) < 2 && !first.0.risks.isEmpty { return [first] }
+        let clean = ordered.filter { $0.0.risks.isEmpty && !$0.0.candidates.isEmpty }
+        if let best = clean.min(by: { rank($0.0) < rank($1.0) }) {
+            if ordered.contains(where: {
+                $0.0.anchor.midY < best.0.anchor.midY && rank($0.0) < 2 &&
+                $0.0.candidates.isEmpty && $0.0.baseHint.count >= 8
+            }) { return [] }
+            return [best]
+        }
+        return pairs
+    }
+}
+
 /// Main-thread owned; field identity is spatial and survives OCR line splitting.
 final class FieldTracker {
     struct Record {
@@ -87,7 +249,7 @@ final class FieldTracker {
         return abs(r.anchor.midY-f.anchor.midY) <= h*0.8 && abs(r.anchor.minX-f.anchor.minX) <= max(r.anchor.width,f.anchor.width)*0.6
     }
     /// Returns only one field. Unknown center targets are retained, not skipped for a backup.
-    func observe(_ o: ScanObservation, kinds: Set<ScanKind>, now: Double, protected: Set<UUID>, voting: Set<UUID>) -> (ScanField, Record)? {
+    func observe(_ o: ScanObservation, kinds: Set<ScanKind>, now: Double, protected: Set<UUID>, voting: Set<UUID>, phoneOrVirtual: Bool = false) -> (ScanField, Record)? {
         invalidated.removeAll(); voteInvalidated.removeAll()
         var pairs: [(ScanField, UUID)] = []
         var used = Set<UUID>()
@@ -172,6 +334,14 @@ final class FieldTracker {
                 if !r.risks.contains(.privacy) { r.revision &+= 1 }
                 r.risks.insert(.privacy);r.recovering=false;r.cleanCount=0;r.cleanSignature="";r.cleanFrame=0
                 records[id]=r;invalidated.insert(id);voteInvalidated.insert(id)
+            }
+        }
+        if phoneOrVirtual && !pairs.isEmpty {
+            pairs = PhoneLayout.preferred(pairs, lines: o.sourceLines)
+            if pairs.isEmpty, let old = selected {
+                invalidated.insert(old)
+                voteInvalidated.insert(old)
+                selected = nil
             }
         }
         guard !pairs.isEmpty else { return nil }

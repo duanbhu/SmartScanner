@@ -15,7 +15,7 @@ ML Kit OCR 使用多帧确认，读取置信度前检查 `confidenceAvailable`�
 
 ## 混扫与确认
 
-纯单号场景默认最小识别间隔为 80 ms，其他场景为 200 ms。显式设置 `recognitionIntervalMs` 可调整间隔，实际识别频率还受设备热状态及处理耗时影响。
+纯单号（`orderNumber`）和手机号或虚拟号（`phoneOrVirtual`）场景默认最小识别间隔为 80 ms，其他场景为 200 ms。显式设置 `recognitionIntervalMs` 可调整间隔，实际识别频率还受设备热状态及处理耗时影响。
 
 条码扫描全屏预览，OCR 只处理指定区域。可按业务设置 `barcodeFormats` 和 `orderNumberPattern`，正则匹配整个单号。纯单号场景 `orderNumber` 默认过滤不足 6 个字符的条码，指定 `orderNumberPattern` 可覆盖该规则。混扫默认不限制单号长度。相同内容的多个码每帧只计一次，保留所有位置。条码与号码分别累计证据，回调前须在同一帧内确认唯一匹配。多个单号都能匹配时等待下一帧。换单清除关联。
 

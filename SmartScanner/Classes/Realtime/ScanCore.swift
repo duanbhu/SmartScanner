@@ -22,6 +22,7 @@ public struct ScanSettings {
     public var lostMs = 800.0
     public var capacity = 32
     public var eventCapacity = 16
+    var phoneOrVirtual: Bool { kinds == [.phone, .virtual] }
     public var lineBreaks = false
     public var phoneLineBreaks: Bool?
     public var extensionLineBreaks: Bool?
@@ -234,6 +235,7 @@ public final class ScanCore {
     private var orderPattern: NSRegularExpression?
     private var deliveredKey: String?
     private var observedKey: String?
+    private var numberConflictUntil = -Double.infinity
     private var decision = "scanning"
     private var lostStart: Double?
     private var lostFrames = 0
@@ -305,6 +307,7 @@ public final class ScanCore {
     }
     public func accepts(_ ticket: ScanTicket) -> Bool { ticket.session == session && ticket.generation == generation && !completed }
     public func invalidate(resetDelivered: Bool = false, newSession: Bool = false) {
+        numberConflictUntil = -Double.infinity
         generation &+= 1; orderNumber = nil; pool.removeAll(); pending.removeAll(); hintFrames.removeAll(); hintSeen.removeAll()
         pairAnchor = nil; previewContact = nil; codeVotes.removeAll(); lastVoteScene = nil
         latencies.removeAll(); gaps.removeAll(); lastCapture = nil; lastFrame = 0; observedKey = nil
@@ -364,7 +367,7 @@ public final class ScanCore {
         guard !o.fields.isEmpty else { return }
         let pinned=Set(pending.values.compactMap(\.fieldID))
         let voting=Set(pool.values.filter { $0.votes.contains { nowMs-$0.time<=settings.maxWindowMs } }.compactMap(\.fieldID))
-        let selection=fieldTracker.observe(o,kinds:settings.kinds,now:nowMs,protected:pinned,voting:voting)
+        let selection=fieldTracker.observe(o,kinds:settings.kinds,now:nowMs,protected:pinned,voting:voting,phoneOrVirtual:settings.phoneOrVirtual)
         let revoked=fieldTracker.invalidated
         if !revoked.isEmpty { pending=pending.filter { $0.value.fieldID.map { !revoked.contains($0) } ?? true } }
         let resetVotes=fieldTracker.voteInvalidated
@@ -431,6 +434,7 @@ public final class ScanCore {
         if observation.fields.isEmpty && observation.candidates.isEmpty && observation.sceneChanged {
             if lostStart == nil { lostStart=nowMs };lostFrames+=1
             if lostFrames>=3 && nowMs-(lostStart ?? nowMs)>=settings.lostMs {
+                numberConflictUntil = -Double.infinity
                 deliveredKey=nil;observedKey=nil;orderNumber=nil;pairAnchor=nil;pool.removeAll();pending.removeAll();fieldTracker.reset();activeField=nil
                 codeVotes.removeAll(); previewContact = nil; lastVoteScene = nil
                 referenceScene=nil
@@ -571,6 +575,20 @@ public final class ScanCore {
         }
         if candidates.isEmpty { decision="noCandidate";return nil }
         let target = Self.key(candidates)
+        // 模糊帧或补读后出现冲突，重新计票。清晰且独立的号码仍保留各自的票。
+        if settings.phoneOrVirtual, observation.layoutMetrics["numberNeedsConfirmation"] == 1 {
+            numberConflictUntil = nowMs + effectiveWindowMs
+        }
+        if settings.phoneOrVirtual, let number = numbers.first, observedKey != target {
+            let conflict = pool.contains { key, entry in
+                key != number.key && nowMs - entry.seen <= effectiveWindowMs &&
+                (entry.box.isEmpty || number.box.isEmpty || entry.box.intersects(number.box))
+            }
+            if conflict && nowMs <= numberConflictUntil {
+                pool = pool.filter { !$0.value.box.intersects(number.box) }
+                numberConflictUntil = nowMs + effectiveWindowMs
+            }
+        }
         if observedKey != target {
             // Revoke a delayed callback on conflict, while retaining independent votes.
             pending=pending.filter { Self.key($0.value.candidates)==target };observedKey=target
@@ -609,7 +627,9 @@ public final class ScanCore {
             pool[c.key] = entry
             let window = min(settings.maxWindowMs, max(settings.windowMs, l + Double(n-1)*g + 200))
             let votes = entry.votes.filter { nowMs-$0.time <= window }.count
-            let direct = c.direct && c.kind != .privacy && c.confidence > settings.highConfidence && !fieldTracker.recovering(owner)
+            let verifyNumber = settings.phoneOrVirtual && (nowMs <= numberConflictUntil ||
+                observation.fields.filter { !$0.privacyOnly && !$0.candidates.isEmpty }.count > 1)
+            let direct = !verifyNumber && c.direct && c.kind != .privacy && c.confidence > settings.highConfidence && !fieldTracker.recovering(owner)
             ready = ready && (direct || votes >= n)
             count = min(count, votes); allDirect = allDirect && direct
         }

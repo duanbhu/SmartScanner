@@ -36,10 +36,10 @@ public enum ScanScenario: Int {
     public var phoneConfirmations: NSNumber?
     public var privacyConfirmations: NSNumber?
     public var virtualConfirmations: NSNumber?
-    // 快速扫过运单时缩短采样间隔，切换场景时只保留调用方显式设置的值。
+    // 快速扫过运单或号码时缩短采样间隔，切换场景时只保留调用方显式设置的值。
     private var intervalOverrideMs: Double?
     public var recognitionIntervalMs: Double {
-        get { intervalOverrideMs ?? (scenario == .orderNumber ? 80 : 200) }
+        get { intervalOverrideMs ?? (scenario == .orderNumber || scenario == .phoneOrVirtual ? 80 : 200) }
         set { intervalOverrideMs = newValue }
     }
     public var candidateWindowMs = 2000.0
