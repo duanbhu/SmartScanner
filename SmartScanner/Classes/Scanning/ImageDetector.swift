@@ -94,6 +94,28 @@ public class ImageDetector: NSObject {
     @objc public private(set) var lastError: NSError?
     public var onStatus: ((String) -> Void)?
     public var onDiagnostic: (([String: Any]) -> Void)?
+    /// 仅在设置回调时输出，主线程调用。只记录时序与计数，不输出识别内容。
+    public var onPerformanceLog: ((String) -> Void)?
+
+    private static let numericFields = [
+        "roiWidth", "roiHeight", "intervalMs", "latencyMs", "frameConversionMs", "modelLoadMs",
+        "detMs", "recMs", "textTotalMs", "focusedRows", "lineRetryCount", "lineRetryMs",
+        "localRetryMs", "confirmationMs", "voteMax", "lineCount", "busyDrops", "intervalDrops", "gateDrops",
+        "targetCount", "riskCount", "layoutReasonCode", "layoutMs", "clearWrap", "numberRecovered"
+    ]
+
+    // 白名单仅接收数值，避免把诊断字典中的候选、截图或识别文本写入日志。
+    static func frameLog(_ metrics: [String: Any], frame: UInt64, decision: String, candidates: Int) -> String {
+        var fields = ["[ScannerPerf] phase=frame", "frame=\(frame)", "decision=\(decision)",
+                      "candidates=\(candidates)", "thermal=\(ProcessInfo.processInfo.thermalState.rawValue)"]
+        for key in numericFields {
+            if let value = metrics[key] as? NSNumber, value.doubleValue.isFinite {
+                fields.append("\(key)=\(value.intValue)")
+            }
+        }
+        return fields.joined(separator: " ")
+    }
+
     /// Opt-in mixed scanning diagnostics including decoded values. Disabled by default.
     public var onPairDiagnostic: (([String: Any]) -> Void)?
     /// 按需开启推理边界事件；默认关闭，供宿主关联拍照与进程内存采样。
@@ -174,8 +196,12 @@ public class ImageDetector: NSObject {
     private func dispatch(_ frame: Frame) {
         let (sampleBuffer, regionRect, previewRegion, captured, generation) = frame
         DispatchQueue.main.async { [self] in
-            guard generation == frameGeneration, active, lastError == nil, let core = core, !core.completed, !busy,
-                  ProcessInfo.processInfo.systemUptime*1000-captured <= activeConfiguration.maxFrameAgeMs else {
+            guard generation == frameGeneration, active, lastError == nil, let core = core, !core.completed, !busy else {
+                gateDrops += 1; releaseAdmission(); return
+            }
+            let age = ProcessInfo.processInfo.systemUptime*1000 - captured
+            guard age <= activeConfiguration.maxFrameAgeMs else {
+                onPerformanceLog?("[ScannerPerf] phase=drop decision=frameTooOld latencyMs=\(Int(age))")
                 gateDrops += 1; releaseAdmission(); return
             }
             guard captured-lastDispatch >= interval else { intervalDrops += 1; releaseAdmission(); return }
@@ -195,6 +221,7 @@ public class ImageDetector: NSObject {
                     await MainActor.run {
                         if diagnoseInference { self.onDiagnostic?(["phase": "inferenceEnd", "frameID": ticket.frame, "stage": "scan", "success": false]) }
                         if self.core?.accepts(ticket) == true && self.active {
+                            self.onPerformanceLog?("[ScannerPerf] phase=error frame=\(ticket.frame) code=\((error as NSError).code)")
                             self.failures += 1
                             if self.failures >= 5 { self.lastError = error as NSError; self.suspend(); self.status("failed") } else { self.status("frameFailed") }
                         }
@@ -261,7 +288,7 @@ public class ImageDetector: NSObject {
         let event = core.consume(observation, ticket: ticket, nowMs: now, actualIntervalMs: interval, scene:output.3)
         trace(observation,image:output.1,ticket:ticket,event:event,now:now)
         status(core.processingLimited ?? "scanning")
-        if onDiagnostic != nil || onPairDiagnostic != nil {
+        if onPerformanceLog != nil || onDiagnostic != nil || onPairDiagnostic != nil {
             var metrics = diagnosticSnapshot
             metrics.merge(engine.performanceMetrics) { _, new in new }
             metrics.merge(observation.layoutMetrics) { _, new in new }
@@ -278,6 +305,8 @@ public class ImageDetector: NSObject {
                 detail["metrics"] = metrics
                 trace(detail)
             }
+            onPerformanceLog?(Self.frameLog(metrics, frame: ticket.frame,
+                decision: metrics["decision"] as? String ?? "unknown", candidates: observation.candidates.count))
             onDiagnostic?(metrics)
         }
         guard active, core.accepts(ticket), let event = event else { return }
@@ -295,14 +324,22 @@ public class ImageDetector: NSObject {
                 result.confirmationCount = event.hits; result.confirmationMethod = event.method
                 let callbackStart = ProcessInfo.processInfo.systemUptime * 1000
                 self.callback?(result)
+                let callbackMs = ProcessInfo.processInfo.systemUptime * 1000 - callbackStart
+                if let log = self.onPerformanceLog {
+                    var line = "[ScannerPerf] phase=delivery frame=\(ticket.frame) method=\(event.method) hits=\(event.hits)"
+                    if let first = event.firstVoteMs {
+                        line += " voteSpanMs=\(Int(ticket.capturedMs - first)) firstToCallbackMs=\(Int(callbackStart - first))"
+                    }
+                    log(line + " lastToCallbackMs=\(Int(callbackStart-ticket.capturedMs)) prepareMs=\(Int(callbackStart-preparedAt)) callbackMs=\(Int(callbackMs))")
+                }
                 if mixed {
                     self.onPairDiagnostic?(["phase": "delivery", "frameID": ticket.frame, "generation": ticket.generation,
                         "values": event.candidates.map(\.value), "frameToCallbackMs": callbackStart - ticket.capturedMs,
-                        "callbackMs": ProcessInfo.processInfo.systemUptime * 1000 - callbackStart])
+                        "callbackMs": callbackMs])
                 }
                 self.onDiagnostic?(["phase": "delivery", "frameID": ticket.frame,
                     "prepareMs": callbackStart - preparedAt, "resultAgeMs": callbackStart - ticket.capturedMs,
-                    "callbackMs": ProcessInfo.processInfo.systemUptime * 1000 - callbackStart])
+                    "callbackMs": callbackMs])
             }
         }
         if let prepare = prepareResult {

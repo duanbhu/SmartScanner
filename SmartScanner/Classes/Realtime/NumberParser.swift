@@ -355,7 +355,11 @@ public extension NumberParser {
                             if !strong { break }
                         }
                         let previous=group.last!,height=max(previous.box.height,next.box.height)
-                        let lastExtensionDigit = consumed==14 && next.confidence>=0.50 && !re(#"^[0-9]$"#,p).isEmpty && next.box.minY-previous.box.maxY<=height && abs(next.box.minX-previous.box.minX)<=height
+                        // payload 会剥离“短信发至”等前缀。补第四位分机时，原行必须只有一位数字。
+                        let lastExtensionDigit = consumed == 14 && next.confidence >= 0.50 &&
+                            next.text.trimmingCharacters(in: .whitespacesAndNewlines) == p &&
+                            !re(#"^[0-9]$"#, p).isEmpty && next.box.minY - previous.box.maxY <= height &&
+                            abs(next.box.minX - previous.box.minX) <= height
                         guard (consumed<14 || lastExtensionDigit),!p.isEmpty,extensionTail(p) else { break }
                     }
                     let previous=group.last!,h=max(previous.box.height,next.box.height)

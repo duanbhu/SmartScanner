@@ -112,6 +112,8 @@ public struct ScanEvent {
     public var fieldID: UUID? = nil
     public var fieldRevision: UInt64 = 0
     var sourceScene: SceneFingerprint? = nil
+    // 仅单号码有效，指实际参与这次确认的第一帧采集时间。
+    var firstVoteMs: Double? = nil
 }
 
 /// Single-owner deterministic state machine. The platform coordinator serializes all calls.
@@ -124,7 +126,11 @@ public final class ScanCore {
     public private(set) var effectiveWindowMs = 2000.0
     public var candidateCount: Int { pool.count }
     public var pendingCount: Int { pending.count }
-    private struct Vote { let frame: UInt64; let time: Double }
+    private struct Vote {
+        let frame: UInt64
+        let time: Double
+        var clearWrap = false
+    }
     private struct Entry { var votes: [Vote]; var seen: Double; let fieldID: UUID?; var box: CGRect }
     private var pool: [String: Entry] = [:]
     private var pending: [UUID: ScanEvent] = [:]
@@ -236,6 +242,7 @@ public final class ScanCore {
     private var deliveredKey: String?
     private var observedKey: String?
     private var numberConflictUntil = -Double.infinity
+    private var wrapConflictUntil = -Double.infinity
     private var decision = "scanning"
     private var lostStart: Double?
     private var lostFrames = 0
@@ -308,6 +315,7 @@ public final class ScanCore {
     public func accepts(_ ticket: ScanTicket) -> Bool { ticket.session == session && ticket.generation == generation && !completed }
     public func invalidate(resetDelivered: Bool = false, newSession: Bool = false) {
         numberConflictUntil = -Double.infinity
+        wrapConflictUntil = -Double.infinity
         generation &+= 1; orderNumber = nil; pool.removeAll(); pending.removeAll(); hintFrames.removeAll(); hintSeen.removeAll()
         pairAnchor = nil; previewContact = nil; codeVotes.removeAll(); lastVoteScene = nil
         latencies.removeAll(); gaps.removeAll(); lastCapture = nil; lastFrame = 0; observedKey = nil
@@ -435,6 +443,7 @@ public final class ScanCore {
             if lostStart == nil { lostStart=nowMs };lostFrames+=1
             if lostFrames>=3 && nowMs-(lostStart ?? nowMs)>=settings.lostMs {
                 numberConflictUntil = -Double.infinity
+                wrapConflictUntil = -Double.infinity
                 deliveredKey=nil;observedKey=nil;orderNumber=nil;pairAnchor=nil;pool.removeAll();pending.removeAll();fieldTracker.reset();activeField=nil
                 codeVotes.removeAll(); previewContact = nil; lastVoteScene = nil
                 referenceScene=nil
@@ -585,6 +594,7 @@ public final class ScanCore {
                 (entry.box.isEmpty || number.box.isEmpty || entry.box.intersects(number.box))
             }
             if conflict && nowMs <= numberConflictUntil {
+                wrapConflictUntil = nowMs + effectiveWindowMs
                 pool = pool.filter { !$0.value.box.intersects(number.box) }
                 numberConflictUntil = nowMs + effectiveWindowMs
             }
@@ -606,6 +616,7 @@ public final class ScanCore {
         guard !pending.values.contains(where: { Self.key($0.candidates) == target }) else { decision="pending";return nil }
         guard pending.count < settings.eventCapacity else { processingLimited = "backpressure";decision="backpressure";return nil }
         var count = Int.max
+        var firstVoteMs: Double?
         var allDirect = true
         var ready = true
         for c in candidates {
@@ -622,7 +633,14 @@ public final class ScanCore {
             let samePlace=entry.box.isEmpty || c.box.isEmpty || (abs(entry.box.midY-c.box.midY)<=max(entry.box.height,c.box.height)*0.8 && abs(entry.box.minX-c.box.minX)<=max(entry.box.width,c.box.width)*0.6)
             if entry.fieldID != owner || !samePlace { entry=Entry(votes:[],seen:nowMs,fieldID:owner,box:c.box) }
             entry.votes = Array(entry.votes.filter { nowMs-$0.time <= settings.maxWindowMs }.suffix(n-1))
-            entry.votes.append(Vote(frame: ticket.frame, time: ticket.capturedMs)); entry.seen = nowMs; entry.box=c.box
+            // 仅默认策略下连续两次清晰跨行读数可以加速，冲突后仍需完整确认。
+            let clearWrap = settings.phoneOrVirtual && n == 3 && candidates.count == 1 &&
+                observation.layoutMetrics["clearWrap"] == 1 && nowMs > wrapConflictUntil &&
+                c.confidence >= settings.highConfidence && !fieldTracker.recovering(owner)
+            let previous = entry.votes.last
+            entry.votes.append(Vote(frame: ticket.frame, time: ticket.capturedMs, clearWrap: clearWrap))
+            entry.seen = nowMs
+            entry.box = c.box
             if pool[c.key] == nil && pool.count >= settings.capacity, let oldest = pool.min(by: { $0.value.seen < $1.value.seen })?.key { pool.removeValue(forKey: oldest) }
             pool[c.key] = entry
             let window = min(settings.maxWindowMs, max(settings.windowMs, l + Double(n-1)*g + 200))
@@ -630,13 +648,19 @@ public final class ScanCore {
             let verifyNumber = settings.phoneOrVirtual && (nowMs <= numberConflictUntil ||
                 observation.fields.filter { !$0.privacyOnly && !$0.candidates.isEmpty }.count > 1)
             let direct = !verifyNumber && c.direct && c.kind != .privacy && c.confidence > settings.highConfidence && !fieldTracker.recovering(owner)
-            ready = ready && (direct || votes >= n)
+            let fastWrap = clearWrap && previous?.clearWrap == true &&
+                previous?.frame == ticket.frame &- 1 && votes >= 2
+            if settings.phoneOrVirtual && candidates.count == 1 && (direct || fastWrap || votes >= n) {
+                firstVoteMs = direct ? ticket.capturedMs : entry.votes.suffix(fastWrap ? 2 : n).first?.time
+            }
+            ready = ready && (direct || fastWrap || votes >= n)
             count = min(count, votes); allDirect = allDirect && direct
         }
         if !observation.fields.isEmpty,let field=activeField,!fieldTracker.allows(field.1,revision:field.2) { processingLimited="fieldIncomplete";decision="recovering";return nil }
         guard ready else { decision="waitingForConfirmations";return nil }
         decision="pending"
         var event = ScanEvent(id: UUID(), ticket: ticket, candidates: candidates, hits: count, method: allDirect ? "confidence" : "votes")
+        event.firstVoteMs = firstVoteMs
         event.sourceScene=scene
         if !observation.fields.isEmpty, let field=activeField { event.fieldID=field.1;event.fieldRevision=field.2 }
         pending[event.id] = event

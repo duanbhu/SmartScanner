@@ -11,8 +11,65 @@ final class PPOCRTextBackend: TextBackend {
         try await recognize(image, settings: nil)
     }
 
-    func recognize(_ image: CGImage, settings: ScanSettings?) async throws -> [ScanLine] {
-        let run = try await runtime.run(image)
+    // 仅下一帧复用定位。缓存不持有图像或号码，局部读数必须来自当前帧。
+    private struct Focus {
+        let scene: SceneFingerprint
+        let size: CGSize
+        let time: TimeInterval
+        let polygons: [[[Int32]]]
+        let hashes: [Int]
+    }
+    private var focus: Focus?
+    private let focusLock = NSLock()
+
+    private func replaceFocus(_ next: Focus?) -> Focus? {
+        focusLock.lock()
+        defer { focusLock.unlock() }
+        let previous = focus
+        focus = next
+        return previous
+    }
+
+    private func focusedLines(_ image: CGImage, scene: SceneFingerprint, previous: Focus) async -> [ScanLine]? {
+        guard previous.size == CGSize(width: image.width, height: image.height),
+              ProcessInfo.processInfo.systemUptime - previous.time < 0.8,
+              PhoneLayout.stable(scene, previous.scene) else { return nil }
+        var lines = [ScanLine]()
+        for (index, polygon) in previous.polygons.enumerated() {
+            guard !Task.isCancelled, let crop = try? QuadTextCrop.crop(image, polygon: polygon),
+                  let result = try? await runtime.recognizeLine(crop),
+                  result.text.hashValue == previous.hashes[index], result.confidence >= 0.82 else { return nil }
+            let row = OCRResult(characterConfidences: result.characterConfidences, characterPositions: result.characterPositions,
+                polygon: polygon, text: result.text, confidence: result.confidence)
+            lines.append(Self.line(row))
+        }
+        return lines
+    }
+
+    private static func line(_ result: OCRResult) -> ScanLine {
+        let xs = result.polygon.map { CGFloat($0[0]) }
+        let ys = result.polygon.map { CGFloat($0[1]) }
+        let x = xs.min() ?? 0, y = ys.min() ?? 0
+        return ScanLine(result.text, confidence: Double(result.confidence),
+            box: CGRect(x: x, y: y, width: (xs.max() ?? x)-x, height: (ys.max() ?? y)-y),
+            characterConfidences: result.characterConfidences, characterPositions: result.characterPositions)
+    }
+
+    func recognize(_ image: CGImage, settings: ScanSettings?, scene: SceneFingerprint? = nil) async throws -> [ScanLine] {
+        if let previous = replaceFocus(nil), let settings, settings.phoneOrVirtual, let scene,
+           let lines = await focusedLines(image, scene: scene, previous: previous) {
+            let polygons = previous.polygons
+            let slopes = polygons.map { CGFloat($0[1][1] - $0[0][1]) / max(1, CGFloat($0[1][0] - $0[0][0])) }
+            let heights = polygons.map { max(1, CGFloat($0[3][1] - $0[0][1])) }
+            if let pair = PhoneLayout.wrap(lines, slopes: slopes, heights: heights,
+                phone: settings.phoneLineBreaks ?? settings.lineBreaks, ext: settings.extensionLineBreaks ?? settings.lineBreaks),
+               let joined = pair.joined(lines) {
+                metrics = ["numberRecovered": 1, "focusedRows": 2, "clearWrap": pair.clear(lines) ? 1 : 0]
+                return joined
+            }
+        }
+        let collectTail = settings.map { $0.phoneOrVirtual && ($0.extensionLineBreaks ?? $0.lineBreaks) } ?? false
+        let run = try await runtime.run(image, collectTail: collectTail)
         let output = run.output
         metrics = ["modelLoadMs": run.modelLoadMs, "coldStart": run.coldStart ? 1 : 0,
             "detMs": output.detectionTime*1000, "detPreMs": output.detectionPreprocessTime*1000,
@@ -20,16 +77,35 @@ final class PPOCRTextBackend: TextBackend {
             "recMs": output.recognitionTime*1000, "recPreMs": output.recognitionPreprocessTime*1000,
             "recInferMs": output.recognitionInferenceTime*1000, "recPostMs": output.recognitionPostprocessTime*1000,
             "ocrMs": output.totalTime*1000]
-        let lines = output.results.map { result in
-            let xs = result.polygon.map { CGFloat($0[0]) }
-            let ys = result.polygon.map { CGFloat($0[1]) }
-            let x = xs.min() ?? 0, y = ys.min() ?? 0
-            return ScanLine(result.text, confidence: Double(result.confidence),
-                box: CGRect(x: x, y: y, width: (xs.max() ?? x)-x, height: (ys.max() ?? y)-y),
-                characterConfidences: result.characterConfidences, characterPositions: result.characterPositions)
-        }
+        // 弱尾数仅供分机补读，不能作为普通 OCR 行交给解析器或复用到下一帧。
+        let regular = collectTail ? output.results.filter { $0.confidence >= 0.50 } : output.results
+        let lines = regular.map(Self.line)
         guard let settings, settings.kinds == [.phone, .virtual] else { return lines }
-        return await recover(image, results: output.results, lines: lines, settings: settings)
+        if regular.count < output.results.count, output.results.count <= 32 {
+            let evidence = output.results.filter {
+                $0.confidence >= 0.50 || PhoneLayout.isWeakExtensionDigit($0.text, confidence: $0.confidence)
+            }
+            let raw = evidence.map(Self.line)
+            let rows = zip(evidence, raw).map { Row($0, box: $1.box) }
+            if let pair = PhoneLayout.wrap(raw, slopes: rows.map(\.slope), heights: rows.map(\.height),
+                                           phone: false, ext: true, allowRetry: true),
+               raw[pair.tail].confidence < 0.50 {
+                guard let read = await reread(image, polygon: evidence[pair.tail].polygon, stretch: true),
+                      read.confidence >= 0.90, let joined = pair.joined(raw, retry: read.text) else {
+                    return raw.indices.filter { $0 != pair.head && raw[$0].confidence >= 0.50 }.map { raw[$0] }
+                }
+                metrics["numberRecovered"] = 1
+                return joined.filter { $0.confidence >= 0.50 }
+            }
+        }
+        let recovered = await recover(image, results: regular, lines: lines, settings: settings)
+        if let scene, settings.phoneOrVirtual, lines.count == 2, output.recognitionLineCount == 2,
+           metrics["clearWrap"] != nil, !Task.isCancelled {
+            _ = replaceFocus(Focus(scene: scene, size: CGSize(width: image.width, height: image.height),
+                time: ProcessInfo.processInfo.systemUptime, polygons: regular.map(\.polygon),
+                hashes: lines.map { $0.text.hashValue }))
+        }
+        return recovered
     }
 
     // 仅供手机号／虚拟号模式使用。检测框保留四角，避免用倾斜后的外接矩形估算行高。
@@ -82,11 +158,12 @@ final class PPOCRTextBackend: TextBackend {
         if settings.phoneOrVirtual {
             if let pair = PhoneLayout.wrap(lines, slopes: rows.map(\.slope), heights: rows.map(\.height),
                                            phone: settings.phoneLineBreaks ?? settings.lineBreaks,
-                                           ext: settings.extensionLineBreaks ?? settings.lineBreaks) {
+                                           ext: settings.extensionLineBreaks ?? settings.lineBreaks, allowRetry: true) {
                 var retry: String?
-                if pair.duplicate || lines[pair.tail].confidence < 0.60 {
-                    let index = pair.duplicate ? pair.head : pair.tail
-                    if let read = await reread(image, polygon: results[index].polygon, stretch: true), read.confidence >= 0.90 {
+                if pair.duplicate || pair.retryHead || pair.retryTail {
+                    let index = pair.retryTail ? pair.tail : pair.head
+                    if let read = await reread(image, polygon: results[index].polygon, stretch: true),
+                       read.confidence >= (pair.missingTail ? 0.95 : 0.90) {
                         retry = read.text
                     }
                 }
@@ -95,6 +172,7 @@ final class PPOCRTextBackend: TextBackend {
                     return lines.indices.filter { $0 != pair.head }.map { lines[$0] }
                 }
                 metrics["numberRecovered"] = 1
+                if !pair.duplicate && !pair.retryHead && !pair.retryTail { metrics["clearWrap"] = pair.clear(lines) ? 1 : 0 }
                 return joined
             }
             // 每帧最多补读一行。优先修复上方主行，完整行和掩码行不额外推理。
@@ -216,14 +294,17 @@ final class PPOCRTextBackend: TextBackend {
         return try? await runtime.recognizeLine(crop)
     }
 
-    func release() { Task { await runtime.release() } }
+    func release() {
+        _ = replaceFocus(nil)
+        Task { await runtime.release() }
+    }
 }
 
 private actor ONNXRuntime {
     private var engine: OCREngine?
     private var running = false
     private var releaseRequested = false
-    func run(_ image: CGImage) async throws -> (output: OCRRunResult, modelLoadMs: Double, coldStart: Bool) {
+    func run(_ image: CGImage, collectTail: Bool) async throws -> (output: OCRRunResult, modelLoadMs: Double, coldStart: Bool) {
         guard !running else { throw NSError(domain: "SmartScanner.Busy", code: 1) }
         running = true
         defer { running = false; if releaseRequested { engine = nil; releaseRequested = false } }
@@ -238,7 +319,7 @@ private actor ONNXRuntime {
         let loadMs = coldStart ? ProcessInfo.processInfo.systemUptime * 1000 - loadStart : 0
         var params = OCRRuntimeParams.noOverrides
         params.textDetLimitSideLen = 640; params.textDetLimitType = "max"
-        params.textRecBatchSize = 1; params.textRecScoreThresh = 0.5
+        params.textRecBatchSize = 1; params.textRecScoreThresh = collectTail ? 0.35 : 0.50
         return (try await engine!.run(image, params: params), loadMs, coldStart)
     }
     func recognizeLine(_ image: CGImage) async throws -> RecognitionEngineResult? {

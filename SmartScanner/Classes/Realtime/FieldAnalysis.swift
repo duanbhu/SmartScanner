@@ -32,6 +32,19 @@ public struct FieldRetry {
 
 // 只比较同列相邻的独立号码行。已折行的字段沿用解析器的完整边界。
 enum PhoneLayout {
+    // 判断能否省略一次检测比判断离场更严格，局部变化也必须回到全框。
+    static func stable(_ scene: SceneFingerprint, _ previous: SceneFingerprint) -> Bool {
+        let count = scene.values.count
+        guard count > 0, previous.values.count == count else { return false }
+        var total = 0.0
+        for (a,b) in zip(scene.values, previous.values) {
+            let delta = abs(a-b)
+            guard delta <= 0.12 else { return false }
+            total += delta
+        }
+        return total <= 0.025 * Double(count)
+    }
+
     static func adjacent(_ a: CGRect, _ b: CGRect) -> Bool {
         let h = max(a.height, b.height)
         let gap = abs(a.midY - b.midY)
@@ -92,36 +105,88 @@ enum PhoneLayout {
         let tail: Int
         let number: String
         let duplicate: Bool
+        let headScore: Double
+        let retryTail: Bool
+        let retryHead: Bool
+        let missingTail: Bool
+
+        // 仅允许完整、逐位可信的原始读数走两帧确认。地址中的楼号不参与评分。
+        func clear(_ lines: [ScanLine]) -> Bool {
+            guard !duplicate, !retryHead, !retryTail, headScore >= 0.95, lines[tail].confidence >= 0.95 else { return false }
+            let count = number.contains("转") ? lines[head].text.count : number.count - lines[tail].text.count
+            return [(lines[head], count), (lines[tail], lines[tail].text.count)].allSatisfy { line, length in
+                line.text.count == line.characterConfidences.count &&
+                    line.characterConfidences.suffix(length).allSatisfy { $0 >= 0.85 }
+            }
+        }
 
         func joined(_ lines: [ScanLine], retry: String? = nil) -> [ScanLine]? {
             let a = lines[head], b = lines[tail]
+            var value = number
             if duplicate {
-                guard let retry, retry.replacingOccurrences(of: "传", with: "转") == String(number.dropLast()) else { return nil }
-            } else if b.confidence < 0.60 && retry != b.text { return nil }
+                // 首读已有明确的转接边界；拉宽复读时分隔字可能消失，所有数字仍须逐位相同。
+                let expected = String(number.dropLast())
+                guard let retry, retry.replacingOccurrences(of: "传", with: "转") == expected ||
+                    retry == expected.replacingOccurrences(of: "转", with: "") else { return nil }
+            } else if retryHead {
+                guard let retry, !retry.contains(where: { "*＊×^•".contains($0) }) else { return nil }
+                let digits = retry.reversed().prefix { $0.isASCII && $0.isNumber }.reversed()
+                guard String(digits) == String(number.dropLast(b.text.count)) else { return nil }
+            } else if retryTail {
+                guard let retry, retry.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+                if missingTail {
+                    // 必须从原尾行读出完整数字，且首读数字全部按原顺序出现。
+                    guard retry.count == b.text.count + 1 else { return nil }
+                    var remaining = b.text[...]
+                    for digit in retry where remaining.first == digit { remaining.removeFirst() }
+                    guard remaining.isEmpty else { return nil }
+                    value = String(number.dropLast(b.text.count)) + retry
+                } else if retry != b.text { return nil }
+            }
             var result = lines
-            result[head] = ScanLine(number, confidence: min(a.confidence, max(b.confidence, 0.60)), box: a.box.union(b.box))
+            result[head] = ScanLine(value, confidence: min(headScore, max(b.confidence, 0.60)), box: a.box.union(b.box))
             result.remove(at: tail)
             return result
         }
     }
 
+    static func isWeakExtensionDigit(_ text: String, confidence: Float) -> Bool {
+        confidence >= 0.35 && confidence < 0.50 && text.utf8.count == 1 &&
+            text.utf8.first.map { (48...57).contains($0) } == true
+    }
+
     static func wrap(_ lines: [ScanLine], slopes: [CGFloat], heights: [CGFloat],
-                     phone: Bool, ext: Bool) -> Wrap? {
+                     phone: Bool, ext: Bool, allowRetry: Bool = false) -> Wrap? {
         guard phone || ext, (2...32).contains(lines.count), heights.count == lines.count, slopes.count == lines.count else { return nil }
         var match: Wrap?
         func validContext(_ s: String) -> Bool {
             s.range(of: #"商品|数量|金额|单价|合计|订单|实付|[*＊×￥¥]"#, options: .regularExpression) == nil
         }
-        for (i, a) in lines.enumerated() where a.confidence >= 0.82 && abs(slopes[i]) <= 0.60 {
+        for (i, a) in lines.enumerated() where abs(slopes[i]) <= 0.60 {
             let text = a.text.trimmingCharacters(in: .whitespaces)
-            let virtual = ext && text.range(of: #"^1[3-9][0-9]{9,10}转[0-9]{3}$"#, options: .regularExpression) != nil
+            // 窄体“转”偶尔被读作分机符号 #，只在主号末位重复且必须复读的路径接受。
+            let virtual = ext && (text.range(of: #"^1[3-9][0-9]{9,10}转[0-9]{3}$"#, options: .regularExpression) != nil ||
+                (allowRetry && text.range(of: #"^1[3-9][0-9]{10}#[0-9]{3}$"#, options: .regularExpression) != nil))
             let prefix = String(text.reversed().prefix(while: { $0.isASCII && $0.isNumber }).reversed())
             let context = String(text.dropLast(prefix.count)).trimmingCharacters(in: .whitespaces)
             guard virtual || (phone && prefix.range(of: #"^1[3-9][0-9]{1,7}$"#, options: .regularExpression) != nil &&
                 (context.isEmpty || (context.range(of: #"[\p{Han}]{2}$"#, options: .regularExpression) != nil && validContext(context)))) else { continue }
+            // 只有上下文合法、逐字置信度与原文对齐时才剥离地址。
+            let scores = a.characterConfidences.suffix(prefix.count)
+            let isolated = !virtual && !context.isEmpty && text == a.text &&
+                a.characterConfidences.count == text.count && a.confidence >= 0.50
+            let headScore = isolated ? scores.reduce(0,+) / Double(prefix.count) : a.confidence
+            let retryHead = allowRetry && isolated && headScore < 0.82 && headScore >= 0.70 && a.confidence >= 0.82
+            guard headScore >= 0.82 || retryHead else { continue }
             let h = heights[i]
-            for (j,b) in lines.enumerated() where i != j && b.text.count == (virtual ? 1 : 11-prefix.count) {
-                guard b.text.allSatisfy({ $0.isASCII && $0.isNumber }), b.confidence >= (virtual ? 0.35 : 0.85),
+            let expected = virtual ? 1 : 11-prefix.count
+            for (j,b) in lines.enumerated() where i != j {
+                let missing = allowRetry && !virtual && !context.isEmpty && expected >= 5 &&
+                    b.text.count == expected - 1 && headScore >= 0.90
+                guard b.text.count == expected || missing else { continue }
+                let retryTail = virtual ? b.confidence < 0.60 : missing || b.confidence < 0.85
+                guard !(retryHead && retryTail), b.text.allSatisfy({ $0.isASCII && $0.isNumber }),
+                      b.confidence >= (virtual ? Double(Float(0.35)) : (allowRetry ? 0.65 : 0.85)),
                       heights[j] >= h * (virtual ? 0.35 : 0.55), heights[j] <= h * 1.55 else { continue }
                 guard !a.box.isEmpty, !b.box.isEmpty else { continue }
                 let dx = a.box.midX - b.box.midX
@@ -153,7 +218,8 @@ enum PhoneLayout {
                         abs(lines[k].box.midY - b.box.midY - slopes[i] * (lines[k].box.midX - b.box.midX)) < 0.45*h
                 }) else { continue }
                 guard match == nil else { return nil }
-                match = Wrap(head: i, tail: j, number: number, duplicate: duplicate)
+                match = Wrap(head: i, tail: j, number: number, duplicate: duplicate, headScore: headScore,
+                             retryTail: retryTail, retryHead: retryHead, missingTail: missing)
             }
         }
         return match

@@ -138,3 +138,98 @@ final class PhoneOrVirtualTests: XCTestCase {
         }
     }
 }
+
+extension PhoneOrVirtualTests {
+    func testAddressScoreUsesOnlyLastDigits() throws {
+        let box = CGRect(x: 10,y: 10,width: 200,height: 30)
+        let head = ScanLine("三栋张先生13900", confidence: 0.62, box: box,
+            characterConfidences: Array(repeating: 0.25,count: 5) + Array(repeating: 0.99,count: 5))
+        let tail = ScanLine("003333", confidence: 0.98, box: CGRect(x: 10,y: 40,width: 75,height: 30),
+            characterConfidences: Array(repeating: 0.99,count: 6))
+        let lines = [head,tail]
+        let pair = try XCTUnwrap(wrapped(lines))
+        XCTAssertTrue(pair.clear(lines))
+        XCTAssertEqual(pair.joined(lines)?.first?.text,mobile)
+        let weak = ScanLine(head.text, confidence: 0.95, box: box, characterConfidences: Array(repeating: 0.41,count: 10))
+        XCTAssertNil(wrapped([weak,tail]))
+        let price = ScanLine("商品数量13900", confidence: 0.95, box: box)
+        XCTAssertNil(wrapped([price,tail]))
+    }
+
+    func testWeakHeadCannotChangeDigitsOrGetFastVote() throws {
+        let upper = ScanLine("张先生13900", confidence: 0.87, box: CGRect(x: 10,y: 10,width: 200,height: 30),
+            characterConfidences: Array(repeating: 0.76,count: 8))
+        let tail = ScanLine("003333", confidence: 0.92, box: CGRect(x: 10,y: 40,width: 70,height: 30))
+        let rows = [upper,tail]
+        let pair = try XCTUnwrap(PhoneLayout.wrap(rows,slopes:[0,0],heights:[30,30],phone:true,ext:true,allowRetry:true))
+        XCTAssertNil(pair.joined(rows,retry:"张先生13901"))
+        XCTAssertNil(pair.joined(rows,retry:"***13900"))
+        XCTAssertEqual(pair.joined(rows,retry:"张先生13900")?.first?.text,mobile)
+        XCTAssertFalse(pair.clear(rows))
+    }
+
+    func testMissingTailRequiresVerifiedReread() throws {
+        let upper = ScanLine("张先生13900", confidence: 0.98, box: CGRect(x: 10,y: 10,width: 200,height: 30))
+        let tail = ScanLine("00333", confidence: 0.82, box: CGRect(x: 10,y: 40,width: 70,height: 30))
+        let lines = [upper,tail]
+        XCTAssertNil(wrapped(lines))
+        let pair = try XCTUnwrap(PhoneLayout.wrap(lines,slopes:[0,0],heights:[30,30],phone:true,ext:true,allowRetry:true))
+        XCTAssertNil(pair.joined(lines))
+        XCTAssertNil(pair.joined(lines,retry:"00333"))
+        XCTAssertNil(pair.joined(lines,retry:"001344"))
+        XCTAssertEqual(pair.joined(lines,retry:"003333")?.first?.text,mobile)
+        XCTAssertFalse(pair.clear(lines))
+    }
+
+    func testFastWrapRequiresTwoClearFramesAndNoConflict() throws {
+        var clear = observation([mobile])
+        clear.layoutMetrics["numberNeedsConfirmation"] = 1
+        clear.layoutMetrics["clearWrap"] = 1
+        var weak = clear
+        weak.layoutMetrics["clearWrap"] = 0
+        XCTAssertEqual(try results([clear]),[])
+        XCTAssertEqual(try results([clear,clear]),[mobile])
+        XCTAssertEqual(try results([weak,clear]),[])
+        XCTAssertEqual(try results([clear,weak]),[])
+        XCTAssertEqual(try results([weak,weak,weak]),[mobile])
+        var conflict = observation(["13900003339"])
+        conflict.layoutMetrics = clear.layoutMetrics
+        XCTAssertEqual(try results([conflict,clear,clear]),[])
+        XCTAssertEqual(try results([conflict,clear,clear,clear]),[mobile])
+    }
+
+    func testNarrowSeparatorRequiresMatchingReread() throws {
+        let upper = ScanLine("155000011111#123", confidence: 0.98, box: CGRect(x: 10,y: 10,width: 220,height: 32))
+        let tail = ScanLine("0", confidence: 0.90, box: CGRect(x: 12,y: 46,width: 11,height: 14))
+        let rows = [upper,tail]
+        let pair = try XCTUnwrap(PhoneLayout.wrap(rows,slopes:[0,0],heights:[32,14],phone:true,ext:true,allowRetry:true))
+        XCTAssertNil(pair.joined(rows))
+        XCTAssertNil(pair.joined(rows,retry:"15500001111124"))
+        XCTAssertEqual(pair.joined(rows,retry:"15500001111123")?.first?.text,main+"0")
+        XCTAssertFalse(pair.clear(rows))
+    }
+
+    func testWeakExtensionDigitNeedsMatchingReread() throws {
+        XCTAssertTrue(PhoneLayout.isWeakExtensionDigit("0", confidence: 0.35))
+        XCTAssertFalse(PhoneLayout.isWeakExtensionDigit("0", confidence: 0.349))
+        XCTAssertFalse(PhoneLayout.isWeakExtensionDigit("0", confidence: 0.50))
+        XCTAssertFalse(PhoneLayout.isWeakExtensionDigit("00", confidence: 0.40))
+        XCTAssertFalse(PhoneLayout.isWeakExtensionDigit("*", confidence: 0.40))
+        let rows = [ScanLine(main, confidence: 0.98, box: CGRect(x: 10,y: 10,width: 220,height: 32)),
+                    ScanLine("0", confidence: Double(Float(0.35)), box: CGRect(x: 12,y: 46,width: 11,height: 14))]
+        let pair = try XCTUnwrap(PhoneLayout.wrap(rows, slopes: [0,0], heights: [32,14], phone: false, ext: true, allowRetry: true))
+        XCTAssertNil(pair.joined(rows))
+        XCTAssertNil(pair.joined(rows, retry: "1"))
+        XCTAssertEqual(pair.joined(rows, retry: "0")?.first?.text, main+"0")
+        XCTAssertFalse(pair.clear(rows))
+        XCTAssertNil(PhoneLayout.wrap(rows, slopes: [0,0], heights: [32,14], phone: true, ext: false, allowRetry: true))
+    }
+
+    func testFocusRequiresStableScene() {
+        let ref = SceneFingerprint(values: Array(repeating:0.50,count:128))
+        XCTAssertTrue(PhoneLayout.stable(ref,ref))
+        XCTAssertFalse(PhoneLayout.stable(ref,SceneFingerprint(values:[])))
+        XCTAssertFalse(PhoneLayout.stable(ref,SceneFingerprint(values:[0.80]+Array(repeating:0.50,count:127))))
+        XCTAssertFalse(PhoneLayout.stable(ref,SceneFingerprint(values:Array(repeating:0.61,count:128))))
+    }
+}

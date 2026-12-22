@@ -4,6 +4,94 @@ import CoreMedia
 @testable import SmartScanner
 
 final class Tests: XCTestCase {
+
+    func testPerformanceLogUsesNumericAllowlist() {
+        let line = ImageDetector.frameLog(["phone": "13900000000", "lineCount": 2, "recMs": "private",
+                                           "values": ["private"], "localRetryMs": 12.4],
+                                          frame: 8, decision: "frameTooOld", candidates: 0)
+        XCTAssertTrue(line.contains("decision=frameTooOld"))
+        XCTAssertTrue(line.contains("localRetryMs=12"))
+        XCTAssertFalse(line.contains("13900000000"))
+        XCTAssertFalse(line.contains("private"))
+    }
+
+    // 用真实帧时钟经过 ImageDetector 入队、OCR、计票、回调。测试图片仅从沙盒读取。
+    @MainActor func testPhoneEfficiencyWhenProvided() async throws {
+        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("phone-perf")
+        let manifest = folder.appendingPathComponent("manifest.json")
+        guard FileManager.default.fileExists(atPath: manifest.path) else { throw XCTSkip("No performance fixtures") }
+        let rows = try JSONDecoder().decode([[String:String]].self, from: Data(contentsOf: manifest))
+        XCTAssertFalse(rows.isEmpty)
+        let config = ScanConfiguration()
+        config.scenario = .phoneOrVirtual
+        config.ocrEngine = .ppocr
+        config.phoneLineBreaks = true
+        config.extensionLineBreaks = true
+        let detector = ImageDetector(configuration: config)
+        XCTAssertNil(detector.onPerformanceLog)
+        defer { detector.releaseResources() }
+        let context = CIContext()
+        var last = 0.0
+        for (index,row) in rows.enumerated() {
+            detector.rescanCurrentTarget()
+            let file = folder.appendingPathComponent(try XCTUnwrap(row["file"]))
+            let image = try XCTUnwrap(UIImage(contentsOfFile: file.path)?.cgImage)
+            let expected = try XCTUnwrap(row["expected"])
+            let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            let region = CGRect(x: 0, y: Int(row["top"] ?? "") ?? 0, width: image.width,
+                                height: Int(row["height"] ?? "") ?? image.height)
+            var buffer: CVPixelBuffer?
+            let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary
+            XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, image.width, image.height,
+                kCVPixelFormatType_32BGRA, attributes, &buffer), kCVReturnSuccess)
+            let pixel = try XCTUnwrap(buffer)
+            context.render(CIImage(cgImage: image), to: pixel)
+            var desc: CMVideoFormatDescription?
+            XCTAssertEqual(CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixel, &desc), noErr)
+            let format = try XCTUnwrap(desc)
+            var result: String?
+            var logs = [String]()
+            detector.completion { result = $0.virtualNumber ?? $0.phone }
+            detector.onPerformanceLog = { logs.append($0) }
+            let now = { ProcessInfo.processInfo.systemUptime }
+            let start = now()
+            for _ in 0..<4 {
+                // 真机热状态可能提高实际帧间隔，换样本时限频也不会重置。
+                let interval = detector.diagnosticSnapshot["intervalMs"] as? Double ?? config.recognitionIntervalMs
+                let delay = last + (interval + 1) / 1000 - now()
+                if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay * 1e9)) }
+                let oldCount = logs.count
+                let drops = detector.diagnosticSnapshot["intervalDrops"] as? Int
+                last = now()
+                var timing = CMSampleTimingInfo(duration: kCMTimeInvalid,
+                    presentationTimeStamp: CMTime(seconds: last, preferredTimescale: 60000), decodeTimeStamp: kCMTimeInvalid)
+                var sample: CMSampleBuffer?
+                XCTAssertEqual(CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pixel, format, &timing, &sample), noErr)
+                detector.recognize(sampleBuffer: try XCTUnwrap(sample), regionRect: region, previewRegion: bounds)
+                while logs.count == oldCount && now() - last < 15 {
+                    if detector.diagnosticSnapshot["intervalDrops"] as? Int != drops { break }
+                    try await Task.sleep(nanoseconds: 2_000_000)
+                }
+                if detector.diagnosticSnapshot["intervalDrops"] as? Int != drops { continue }
+                guard logs.count > oldCount else { XCTFail("No frame diagnostic for case \(index+1)"); break }
+                if logs.last?.contains("decision=pending") == true {
+                    while result == nil && now() - last < 15 { try await Task.sleep(nanoseconds: 2_000_000) }
+                }
+                if result != nil || logs.last?.contains("frameTooOld") == true { break }
+            }
+            let elapsed = Int((now()-start)*1000)
+            for line in logs {
+                XCTAssertFalse(line.contains(expected))
+                print("sample=\(index+1) \(line)")
+            }
+            print("PerfCase \(index+1) matched=\(result == expected) delivered=\(result != nil) elapsedMs=\(elapsed)")
+            XCTAssertTrue(logs.contains { $0.contains("phase=frame") }, "No frame for case \(index+1)")
+            if row["partial"] == "true" { XCTAssertTrue(result == nil, "Unexpected partial result for case \(index+1)") }
+            else { XCTAssertTrue(result == expected, "Unexpected result for case \(index+1)") }
+            XCTAssertEqual(logs.filter { $0.contains("phase=delivery") }.count, result == nil ? 0 : 1)
+        }
+    }
+
     func testPhoneOrVirtualIntervalAndConfirmations() throws {
         let config = ScanConfiguration()
         config.scenario = .phoneOrVirtual

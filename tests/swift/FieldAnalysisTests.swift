@@ -280,6 +280,21 @@ final class FieldAnalysisTests: XCTestCase {
         XCTAssertNil(frame(c,4,parse("13800138000")));XCTAssertNil(frame(c,5,parse("13800138000")))
         XCTAssertEqual(frame(c,6,parse("13800138000"))?.hits,3)
     }
+    func testWrappedExtensionRequiresStandaloneLastDigit() {
+        let head = ScanLine("13800138000转821", confidence: 0.99, box: CGRect(x: 20, y: 50, width: 240, height: 20))
+        func values(_ text: String) -> [String] {
+            let next = ScanLine(text, confidence: 0.99, box: CGRect(x: 20, y: 75, width: CGFloat(text.count * 12), height: 20))
+            return NumberParser.extract([head, next], lineBreaks: true, imageBounds: bounds)
+                .candidates.filter { $0.kind == .virtual }.map(\.value)
+        }
+
+        for note in ["若无法接通，请将订单号短信发至“1", "短信发至1", "备注：1"] {
+            XCTAssertEqual(values(note), ["13800138000转821"], note)
+        }
+        XCTAssertEqual(values(" 1 "), ["13800138000转8211"])
+        XCTAssertEqual(values("0"), ["13800138000转8210"])
+    }
+
     func testVirtualLastDigitWrapAndReadableTruncatedTail() throws {
         let b=CGRect(x:20,y:50,width:240,height:20)
         let line=ScanLine("13800138000转565",confidence:0.99,box:b)

@@ -94,7 +94,7 @@ final class FrameRecognizer {
         let conversion = Self.now-started
         // Keep all boxes relative to the analysis image, including codes outside the text crop.
         let codeOffset = CGPoint(x: preview.minX - textRegion.minX, y: preview.minY - textRegion.minY)
-        let observation = try await recognize(image, codeImage: codeImage, codeOffset: codeOffset, options: options, settings: settings)
+        let observation = try await recognize(image, codeImage: codeImage, codeOffset: codeOffset, options: options, settings: settings, scene: fingerprint)
         performanceMetrics["frameConversionMs"] = conversion
         return (observation, UIImage(cgImage: image), Self.now-started, fingerprint)
     }
@@ -103,17 +103,17 @@ final class FrameRecognizer {
         try await recognize(image, codeImage: image, codeOffset: .zero, options: options, settings: settings)
     }
 
-    private func recognize(_ image: CGImage, codeImage: CGImage, codeOffset: CGPoint, options: DetecteOptions, settings: ScanSettings) async throws -> ScanObservation {
+    private func recognize(_ image: CGImage, codeImage: CGImage, codeOffset: CGPoint, options: DetecteOptions, settings: ScanSettings, scene: SceneFingerprint? = nil) async throws -> ScanObservation {
         if let availabilityError { throw availabilityError }
         let code: ([ScanCandidate], Double)
         let ocr: ([ScanLine], Double)
         if settings.parallelRecognition && codes != nil && text != nil && ProcessInfo.processInfo.thermalState.rawValue <= ProcessInfo.ThermalState.fair.rawValue {
             async let decoded = decode(codeImage, options: options)
-            async let recognized = recognizeText(image, settings: settings)
+            async let recognized = recognizeText(image, settings: settings, scene: scene)
             (code, ocr) = try await (decoded, recognized)
         } else {
             code = try decode(codeImage, options: options)
-            ocr = try await recognizeText(image, settings: settings)
+            ocr = try await recognizeText(image, settings: settings, scene: scene)
         }
         let (found, decodeMs) = code
         let (lines, textMs) = ocr
@@ -129,6 +129,11 @@ final class FrameRecognizer {
                $0.direct && $0.confidence > settings.highConfidence && Self.hasWeakEdges(image, box: $0.box)
            }) {
             observation.layoutMetrics["numberNeedsConfirmation"] = 1
+            if text?.metrics["clearWrap"] == 1, observation.candidates.count == 1,
+               let field = observation.fields.first, observation.fields.count == 1,
+               field.risks.isEmpty, !Self.hasWeakEdges(image, box: field.box) {
+                observation.layoutMetrics["clearWrap"] = 1
+            }
         }
         performanceMetrics = (text?.metrics ?? [:]).merging(["barcodeTotalMs": decodeMs, "barcodeCandidates": Double(found.count), "textTotalMs": textMs]) { _, new in new }
         return observation
@@ -164,12 +169,12 @@ final class FrameRecognizer {
         return (result, Self.now-started)
     }
 
-    private func recognizeText(_ image: CGImage, settings: ScanSettings) async throws -> ([ScanLine], Double) {
+    private func recognizeText(_ image: CGImage, settings: ScanSettings, scene: SceneFingerprint?) async throws -> ([ScanLine], Double) {
         guard let text else { return ([], 0) }
         let started = Self.now
         #if SMARTSCANNER_PPOCR
         if let backend = text as? PPOCRTextBackend {
-            let result = try await backend.recognize(image, settings: settings)
+            let result = try await backend.recognize(image, settings: settings, scene: scene)
             return (result, Self.now-started)
         }
         #endif
