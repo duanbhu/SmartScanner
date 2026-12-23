@@ -26,6 +26,7 @@ final class ViewController: UIViewController, CameraScanViewable {
     private let phoneValue = UILabel()
     private let pairStatus = UILabel()
     private var standardConstraints: [NSLayoutConstraint] = []
+    private var phoneConstraints: [NSLayoutConstraint] = []
     private var pairConstraints: [NSLayoutConstraint] = []
     private var hasPair = false
     private var frameCount = 0
@@ -190,14 +191,24 @@ final class ViewController: UIViewController, CameraScanViewable {
         }
         let scanHeight = frame.heightAnchor.constraint(equalToConstant: 82)
         scanHeight.priority = .defaultHigh
+        // 跟随 MobileExt 群呼的 375 宽设计稿，取框也使用这个视图的实际边界。
+        let phoneHeight = frame.heightAnchor.constraint(equalTo: preview.widthAnchor, multiplier: 82.0 / 375)
+        phoneHeight.priority = .defaultHigh
         preview.flashingLine()
         buildPairPanel(in: preview)
-        standardConstraints = [
+        let placement = [
             prompt.topAnchor.constraint(equalTo: torchButton.bottomAnchor, constant: 16),
             frame.topAnchor.constraint(equalTo: prompt.bottomAnchor, constant: 16),
+            frame.bottomAnchor.constraint(lessThanOrEqualTo: panel.topAnchor, constant: -12)
+        ]
+        phoneConstraints = placement + [
+            frame.centerXAnchor.constraint(equalTo: preview.centerXAnchor),
+            frame.widthAnchor.constraint(equalTo: preview.widthAnchor, multiplier: 331.0 / 375),
+            phoneHeight
+        ]
+        standardConstraints = placement + [
             frame.leadingAnchor.constraint(equalTo: prompt.leadingAnchor),
             frame.trailingAnchor.constraint(equalTo: prompt.trailingAnchor),
-            frame.bottomAnchor.constraint(lessThanOrEqualTo: panel.topAnchor, constant: -12),
             scanHeight
         ]
         pairConstraints = [
@@ -312,8 +323,9 @@ final class ViewController: UIViewController, CameraScanViewable {
         case .phoneOrVirtual: scanView.notes = "请对准手机号或虚拟号"
         case .code: scanView.notes = "请对准条码或二维码"
         }
-        NSLayoutConstraint.deactivate(needsPair ? standardConstraints : pairConstraints)
-        NSLayoutConstraint.activate(needsPair ? pairConstraints : standardConstraints)
+        NSLayoutConstraint.deactivate(standardConstraints + phoneConstraints + pairConstraints)
+        let singleConstraints = scenario == .phoneOrVirtual ? phoneConstraints : standardConstraints
+        NSLayoutConstraint.activate(needsPair ? pairConstraints : singleConstraints)
         panel.isHidden = needsPair
         pairPanel.isHidden = !needsPair
         pairStatus.isHidden = !needsPair
