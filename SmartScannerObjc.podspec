@@ -43,7 +43,7 @@ Pod::Spec.new do |s|
     ocr.public_header_files = 'SmartScanner/Classes/ONNX/*.h'
     ocr.private_header_files = 'SmartScanner/Classes/ONNX/ThirdParty/**/*.hpp'
     ocr.resource_bundles = { 'SmartScannerModels' => ['SmartScanner/Assets/Models', 'SmartScanner/Assets/model-manifest.json', 'SmartScanner/Assets/ThirdPartyNotices.txt'] }
-    ocr.dependency 'onnxruntime-objc', '1.24.3'
+    ocr.dependency 'onnxruntime-objc', '1.26.0'
     ocr.dependency 'Yams', '5.0.6'
     ocr.dependency 'OpenCV', '4.3.0'
     ocr.libraries = 'c++'

@@ -44,11 +44,11 @@ PODS:
     - nanopb/encode (= 3.30910.0)
   - nanopb/decode (3.30910.0)
   - nanopb/encode (3.30910.0)
-  - onnxruntime-c (1.24.3)
-  - onnxruntime-objc (1.24.3):
-    - onnxruntime-objc/Core (= 1.24.3)
-  - onnxruntime-objc/Core (1.24.3):
-    - onnxruntime-c (= 1.24.3)
+  - onnxruntime-c (1.26.0)
+  - onnxruntime-objc (1.26.0):
+    - onnxruntime-objc/Core (= 1.26.0)
+  - onnxruntime-objc/Core (1.26.0):
+    - onnxruntime-c (= 1.26.0)
   - OpenCV (4.3.0)
   - PromisesObjC (2.4.0)
   - SmartScanner/Camera (3.0.0):
@@ -58,7 +58,7 @@ PODS:
     - GoogleMLKit/BarcodeScanning (= 9.0.0)
     - SmartScanner/Session
   - SmartScanner/PPOCR (3.0.0):
-    - onnxruntime-objc (= 1.24.3)
+    - onnxruntime-objc (= 1.26.0)
     - OpenCV (= 4.3.0)
     - SmartScanner/Session
     - Yams (= 5.0.6)
@@ -109,11 +109,11 @@ SPEC CHECKSUMS:
   MLKitCommon: 47d47b50a031d00db62f1b0efe5a1d8b09a3b2e6
   MLKitVision: 39a5a812db83c4a0794445088e567f3631c11961
   nanopb: fad817b59e0457d11a5dfbde799381cd727c1275
-  onnxruntime-c: 4a1a1a81da2087869dc9b6357f182952db2df29c
-  onnxruntime-objc: f9310465f0a284682811d071b7eb8e93f10517b8
+  onnxruntime-c: e6e9272f5996fed3ea3ca3c9bc843478b2ecbc73
+  onnxruntime-objc: 63687acb8d78c35dd0ab097abf755b1f3dc468c7
   OpenCV: 681e0451c1e54c5930a8922277f817ed5d5ab459
   PromisesObjC: f5707f49cb48b9636751c5b2e7d227e43fba9f47
-  SmartScanner: 8db792be691b8b9d11bd118c22ded5082fe67b6b
+  SmartScanner: f08c94aa40803aa833581f206186c1a6e2d903c0
   Yams: e10dae147f517ed57ecae37c5e8681bdf8fcab65
 
 PODFILE CHECKSUM: dc727f8f0acc6feb5089c6cf0e2fc776b3a1f2f7

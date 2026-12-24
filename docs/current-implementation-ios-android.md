@@ -84,7 +84,7 @@ rescanCurrentTarget 清确认票和返回去重，但保留字段风险。stop �
 
 **运行环境与接入。** iOS 最低 16，Swift / ObjC，保留 ImageDetector、CameraScannable、ObjC Session 及旧引擎名称兼容入口。Android 最低 API 26，Kotlin / Java，采用 core、onnx、camera、ui 等独立模块和 AAR。Android 内嵌 ScannerView 支持连续回调，ScanContract / ScannerActivity 强制单次模式。
 
-**底层版本。** iOS 使用 onnxruntime-objc 1.24.3、OpenCV 4.3.0；Android 使用 onnxruntime-android 1.21.1、OpenCV 4.12.0。模型 hash 一致不代表前后处理数值和相机图像逐像素一致；本地模糊图回放已出现一端三位分机、另一端四位分机的差异。
+**底层版本。** iOS 使用 onnxruntime-objc 1.26.0、OpenCV 4.3.0；Android 使用 onnxruntime-android 1.21.1、OpenCV 4.12.0。模型 hash 一致不代表前后处理数值和相机图像逐像素一致；本地模糊图回放已出现一端三位分机、另一端四位分机的差异。
 
 **相机与裁图。** iOS 用 AVFoundation、BGRA、Core Image，默认 720p 竖屏，按 aspect-fill 几何映射 ROI。Android 用 CameraX，申请 1280×720，实际尺寸由设备协商；使用共享 ViewPort、RGBA stride 打包、旋转后裁 ROI。两端默认框外观相近，实际裁图链不同。
 
